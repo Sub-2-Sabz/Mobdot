@@ -1,0 +1,67 @@
+name: Build Android Editor (Mobile UI)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [mobile-ui]
+
+env:
+  SCONS_FLAGS: >-
+    arch=arm64
+    production=yes
+    module_text_server_fb_enabled=yes
+
+jobs:
+  build-android-editor:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply mobile UI patch
+        run: git apply godot-mobile-ui.patch
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Restore Godot build cache
+        uses: ./.github/actions/godot-cache-restore
+        with:
+          cache-name: android-editor-mobile-ui
+        continue-on-error: true
+
+      - name: Setup Python and SCons
+        uses: ./.github/actions/godot-deps
+
+      - name: Compile editor
+        uses: ./.github/actions/godot-build
+        with:
+          scons-flags: ${{ env.SCONS_FLAGS }}
+          platform: android
+          target: editor
+
+      - name: Save Godot build cache
+        uses: ./.github/actions/godot-cache-save
+        with:
+          cache-name: android-editor-mobile-ui
+        continue-on-error: true
+
+      - name: Generate editor APK
+        run: |
+          cd platform/android/java
+          ./gradlew generateGodotEditor
+          cd ../../..
+          ls -l bin/android_editor_builds/
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: godot-android-editor-mobile-ui
+          path: bin/android_editor_builds/*.apk
+          if-no-files-found: error
