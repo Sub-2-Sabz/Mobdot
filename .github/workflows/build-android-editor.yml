@@ -10,6 +10,8 @@ env:
     arch=arm64
     production=yes
     module_text_server_fb_enabled=yes
+    swappy=no
+    accesskit=no
 
 jobs:
   build-android-editor:
