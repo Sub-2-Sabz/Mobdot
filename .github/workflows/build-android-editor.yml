@@ -57,10 +57,14 @@ jobs:
       - name: Generate editor APK
         run: |
           cd platform/android/java
-          ./gradlew generateGodotEditor
+          for i in 1 2 3; do
+            ./gradlew generateGodotEditor --refresh-dependencies && break
+            echo "Gradle failed, retry $i"
+            sleep 20
+          done
           cd ../../..
           ls -l bin/android_editor_builds/
-
+  
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
