@@ -1,9 +1,21 @@
 name: Build Android Editor (Mobile UI)
 
+# Put this file in .github/workflows/ of your Godot fork.
+# The patch file (godot-mobile-ui.patch) must sit in the repo root.
+# Run it from the Actions tab or push to the branch below.
+
 on:
   workflow_dispatch:
   push:
-    branches: [mobile-ui]
+    branches: [mobile-ui, "update-*"]
+
+# A new push to the same branch cancels the older build of it.
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
 
 env:
   SCONS_FLAGS: >-
@@ -64,10 +76,17 @@ jobs:
           done
           cd ../../..
           ls -l bin/android_editor_builds/
-  
+
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: godot-android-editor-mobile-ui
           path: bin/android_editor_builds/*.apk
           if-no-files-found: error
+
+      # Publishes the APK as a release so the in-app updater can link straight to it.
+      - name: Publish APK release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "mobdot-${{ github.ref_name }}-${{ github.run_number }}"             bin/android_editor_builds/*.apk             --prerelease --target "${{ github.sha }}"             --title "Mobdot ${{ github.ref_name }} #${{ github.run_number }}"             --notes "Built from ${{ github.sha }}"
