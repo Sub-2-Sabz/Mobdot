@@ -71,6 +71,15 @@ jobs:
           cache-name: android-editor-mobile-ui
         continue-on-error: true
 
+      # The Gradle publishing plugin is only needed to upload Godot to Maven Central, and downloading it
+      # sometimes fails on the runners. The editor build does not use it, so it is removed first.
+      - name: Remove the unused publishing plugin
+        run: |
+          cd platform/android/java
+          sed -i "/gradle-nexus.publish-plugin/d" build.gradle settings.gradle
+          sed -i '/^\/\/ Set up Sonatype repository/,$d' scripts/publish-root.gradle
+          grep -rn "gradle-nexus\|nexusPublishing" . --include=*.gradle || echo "plugin removed"
+
       - name: Generate editor APK
         run: |
           cd platform/android/java
