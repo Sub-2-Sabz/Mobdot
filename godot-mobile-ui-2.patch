@@ -1,0 +1,1931 @@
+diff --git a/editor/git_client/git_client_dock.cpp b/editor/git_client/git_client_dock.cpp
+new file mode 100644
+index 0000000..5bb69a4
+--- /dev/null
++++ b/editor/git_client/git_client_dock.cpp
+@@ -0,0 +1,1486 @@
++/**************************************************************************/
++/*  git_client_dock.cpp                                                   */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "git_client_dock.h"
++
++#include "mobdot_updater.h"
++
++#include "core/io/file_access.h"
++#include "core/io/json.h"
++#include "core/object/callable_mp.h"
++#include "core/os/os.h"
++#include "editor/file_system/editor_file_system.h"
++#include "editor/file_system/editor_paths.h"
++#include "editor/themes/editor_scale.h"
++#include "scene/gui/box_container.h"
++#include "scene/gui/button.h"
++#include "scene/gui/check_box.h"
++#include "scene/gui/dialogs.h"
++#include "scene/gui/flow_container.h"
++#include "scene/gui/label.h"
++#include "scene/gui/line_edit.h"
++#include "scene/gui/option_button.h"
++#include "scene/gui/rich_text_label.h"
++#include "scene/gui/scroll_container.h"
++#include "scene/gui/tab_container.h"
++#include "scene/gui/tree.h"
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Background jobs. Network and disk work runs on a worker thread; the interface is only touched on the main thread.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void GitClientDock::_job_thread(void *p_userdata) {
++	Job *job = (Job *)p_userdata;
++	job->work();
++	callable_mp(job->owner, &GitClientDock::_job_finished).call_deferred();
++}
++
++void GitClientDock::_job_finished() {
++	Job *job = current_job;
++	if (!job) {
++		return;
++	}
++	WorkerThreadPool::get_singleton()->wait_for_task_completion(job->task);
++	std::function<void()> done = job->done;
++	memdelete(job);
++	current_job = nullptr;
++	set_process(false);
++	if (done) {
++		done();
++	}
++}
++
++void GitClientDock::_run(const String &p_title, std::function<void()> p_work, std::function<void()> p_done) {
++	if (current_job) {
++		_set_status(vformat(TTR("Still busy: %s"), busy_title), true);
++		return;
++	}
++	busy_title = p_title;
++	_set_progress(String());
++	_set_status(p_title + "...");
++	Job *job = memnew(Job);
++	job->owner = this;
++	job->work = p_work;
++	job->done = p_done;
++	current_job = job;
++	set_process(true);
++	job->task = WorkerThreadPool::get_singleton()->add_native_task(&GitClientDock::_job_thread, job, true, p_title);
++}
++
++void GitClientDock::_set_progress(const String &p_text) {
++	MutexLock lock(progress_mutex);
++	progress_text = p_text;
++}
++
++void GitClientDock::_set_status(const String &p_text, bool p_error) {
++	status_label->set_text(p_text);
++	status_label->add_theme_color_override("font_color", p_error ? Color(1.0, 0.45, 0.4) : Color(0.85, 0.85, 0.85));
++}
++
++void GitClientDock::_notification(int p_what) {
++	switch (p_what) {
++		case NOTIFICATION_READY: {
++			_load_accounts();
++			if (GitLocal::load_link(link)) {
++				has_link = true;
++				provider_option->select(_kind_index(link.provider));
++				_provider_changed(_kind_index(link.provider));
++			}
++			_update_ui();
++			if (has_link) {
++				_refresh_status();
++			}
++		} break;
++		case NOTIFICATION_PROCESS: {
++			if (current_job) {
++				String text;
++				{
++					MutexLock lock(progress_mutex);
++					text = progress_text;
++				}
++				if (!text.is_empty()) {
++					status_label->set_text(text);
++				}
++			}
++		} break;
++	}
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Accounts.
++// ---------------------------------------------------------------------------------------------------------------------
++
++String GitClientDock::_kind(int p_index) const {
++	return p_index == 1 ? "gitlab" : "github";
++}
++
++int GitClientDock::_kind_index(const String &p_kind) const {
++	return p_kind == "gitlab" ? 1 : 0;
++}
++
++String GitClientDock::_active_kind() const {
++	return _kind(provider_option->get_selected());
++}
++
++std::shared_ptr<GitProvider> GitClientDock::_make_provider(const String &p_kind) {
++	const Account &a = accounts[_kind_index(p_kind)];
++	std::shared_ptr<GitProvider> provider = GitProvider::create(p_kind, a.token, a.host);
++	provider->progress = [this](const String &p_text) {
++		_set_progress(p_text);
++	};
++	return provider;
++}
++
++bool GitClientDock::_require_account(const String &p_kind) {
++	if (accounts[_kind_index(p_kind)].token.is_empty()) {
++		_set_status(vformat(TTR("Sign in to %s first (Account tab)."), p_kind == "gitlab" ? "GitLab" : "GitHub"), true);
++		tabs->set_current_tab(0);
++		return false;
++	}
++	return true;
++}
++
++bool GitClientDock::_require_link() {
++	if (!has_link) {
++		_set_status(TTR("This project is not linked to a repository. Pick one in the Repos tab and tap Link Project."), true);
++		return false;
++	}
++	return _require_account(link.provider);
++}
++
++const GitRepo *GitClientDock::_selected_repo() const {
++	TreeItem *item = repo_tree->get_selected();
++	if (!item) {
++		return nullptr;
++	}
++	const int index = item->get_metadata(0);
++	return index >= 0 && index < repos.size() ? &repos[index] : nullptr;
++}
++
++void GitClientDock::_load_accounts() {
++	const String path = EditorPaths::get_singleton()->get_config_dir().path_join("git_accounts.json");
++	if (!FileAccess::exists(path)) {
++		return;
++	}
++	const Variant parsed = JSON::parse_string(FileAccess::get_file_as_string(path));
++	if (parsed.get_type() != Variant::DICTIONARY) {
++		return;
++	}
++	const Dictionary d = parsed;
++	for (int i = 0; i < ACCOUNT_COUNT; i++) {
++		const Dictionary a = d.get(_kind(i), Dictionary());
++		accounts[i].token = a.get("token", "");
++		accounts[i].host = a.get("host", "");
++		accounts[i].user = a.get("user", "");
++	}
++}
++
++void GitClientDock::_save_accounts() const {
++	Dictionary d;
++	for (int i = 0; i < ACCOUNT_COUNT; i++) {
++		Dictionary a;
++		a["token"] = accounts[i].token;
++		a["host"] = accounts[i].host;
++		a["user"] = accounts[i].user;
++		d[_kind(i)] = a;
++	}
++	Ref<FileAccess> f = FileAccess::open(EditorPaths::get_singleton()->get_config_dir().path_join("git_accounts.json"), FileAccess::WRITE);
++	if (f.is_valid()) {
++		f->store_string(JSON::stringify(d));
++	}
++}
++
++void GitClientDock::_provider_changed(int p_index) {
++	const Account &a = accounts[p_index];
++	host_edit->set_visible(p_index == 1);
++	host_edit->set_text(a.host);
++	token_edit->set_text(String());
++	repos.clear();
++	_fill_repos();
++	_update_ui();
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Interface updates.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void GitClientDock::_update_ui() {
++	const int index = provider_option->get_selected();
++	const Account &a = accounts[index];
++	if (a.token.is_empty()) {
++		account_label->set_text(TTR("Not signed in."));
++	} else {
++		account_label->set_text(vformat(TTR("Signed in as %s."), a.user));
++	}
++	if (has_link) {
++		const String provider_name = link.provider == "gitlab" ? "GitLab" : "GitHub";
++		header_label->set_text(vformat("%s  |  %s  |  %s", provider_name, link.repo.full_name, link.branch));
++		link_label->set_text(vformat(TTR("Linked to %s, branch %s."), link.repo.full_name, link.branch) + (remote_ahead ? " " + TTR("The server has newer commits: tap Pull.") : String()));
++	} else {
++		header_label->set_text(TTR("Git: not linked to a repository"));
++		link_label->set_text(TTR("Not linked. In Repos, pick a repository and tap Link Project."));
++	}
++	push_button->set_disabled(!has_link);
++}
++
++void GitClientDock::_fill_repos() {
++	repo_tree->clear();
++	TreeItem *root = repo_tree->create_item();
++	for (int i = 0; i < repos.size(); i++) {
++		TreeItem *item = repo_tree->create_item(root);
++		item->set_text(0, repos[i].full_name);
++		item->set_tooltip_text(0, repos[i].description);
++		item->set_text(1, repos[i].is_private ? TTR("Private") : TTR("Public"));
++		item->set_metadata(0, i);
++	}
++}
++
++void GitClientDock::_fill_changes() {
++	change_tree->clear();
++	TreeItem *root = change_tree->create_item();
++	for (int i = 0; i < changes.size(); i++) {
++		TreeItem *item = change_tree->create_item(root);
++		item->set_cell_mode(0, TreeItem::CELL_MODE_CHECK);
++		item->set_editable(0, true);
++		item->set_checked(0, true);
++		const int kind = changes[i].kind;
++		item->set_text(1, String(kind == GitLocal::CHANGE_ADDED ? "A  " : (kind == GitLocal::CHANGE_MODIFIED ? "M  " : "D  ")) + changes[i].path);
++		item->set_custom_color(1, kind == GitLocal::CHANGE_ADDED ? Color(0.45, 0.85, 0.5) : (kind == GitLocal::CHANGE_MODIFIED ? Color(0.95, 0.8, 0.35) : Color(0.95, 0.45, 0.4)));
++		item->set_metadata(0, i);
++	}
++}
++
++void GitClientDock::_fill_branches() {
++	branch_option->clear();
++	pull_target_option->clear();
++	int current = -1;
++	int target = -1;
++	for (int i = 0; i < branches.size(); i++) {
++		branch_option->add_item(branches[i].name);
++		pull_target_option->add_item(branches[i].name);
++		if (has_link && branches[i].name == link.branch) {
++			current = i;
++		}
++		if (has_link && branches[i].name == link.repo.default_branch) {
++			target = i;
++		}
++	}
++	if (current >= 0) {
++		branch_option->select(current);
++	}
++	if (target >= 0) {
++		pull_target_option->select(target);
++	}
++}
++
++void GitClientDock::_fill_commits() {
++	commit_tree->clear();
++	TreeItem *root = commit_tree->create_item();
++	for (int i = 0; i < commits.size(); i++) {
++		TreeItem *item = commit_tree->create_item(root);
++		item->set_text(0, commits[i].message.get_slicec('\n', 0));
++		item->set_text(1, commits[i].author);
++		item->set_text(2, commits[i].date.left(10));
++		item->set_metadata(0, i);
++	}
++}
++
++void GitClientDock::_fill_pulls() {
++	pull_tree->clear();
++	TreeItem *root = pull_tree->create_item();
++	for (int i = 0; i < pulls.size(); i++) {
++		TreeItem *item = pull_tree->create_item(root);
++		item->set_text(0, "#" + pulls[i].id + "  " + pulls[i].title);
++		item->set_text(1, pulls[i].source + " > " + pulls[i].target);
++		item->set_text(2, pulls[i].author);
++		item->set_metadata(0, i);
++	}
++}
++
++void GitClientDock::_commit_selected() {
++	TreeItem *item = commit_tree->get_selected();
++	if (!item) {
++		return;
++	}
++	const int index = item->get_metadata(0);
++	if (index >= 0 && index < commits.size()) {
++		commit_detail->set_text(commits[index].sha.left(8) + "\n" + commits[index].message);
++	}
++}
++
++void GitClientDock::_tab_changed(int p_tab) {
++	if (!has_link) {
++		return;
++	}
++	if (p_tab == 2) {
++		_refresh_status();
++	} else if (p_tab == 3) {
++		_refresh_history();
++	} else if (p_tab == 4) {
++		_refresh_pulls();
++	}
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Dialog helpers.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void GitClientDock::_confirm_requested(ConfirmAction p_action, const String &p_text, const String &p_pending) {
++	confirm_action = p_action;
++	pending_text = p_pending;
++	confirm_dialog->set_text(p_text);
++	confirm_dialog->popup_centered_clamped(Size2(420, 0) * EDSCALE, 0.9);
++}
++
++void GitClientDock::_text_requested(TextAction p_action, const String &p_title, const String &p_default) {
++	text_action = p_action;
++	text_dialog->set_title(p_title);
++	text_edit->set_text(p_default);
++	text_dialog->popup_centered_clamped(Size2(420, 0) * EDSCALE, 0.9);
++	text_edit->grab_focus();
++	text_edit->select_all();
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Account and repositories.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void GitClientDock::_sign_in() {
++	const String kind = _active_kind();
++	const String token = token_edit->get_text().strip_edges();
++	const String host = host_edit->get_text().strip_edges();
++	if (token.is_empty()) {
++		_set_status(TTR("Paste an access token first."), true);
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	std::shared_ptr<GitProvider> provider = GitProvider::create(kind, token, host);
++	_run(
++			TTR("Signing in"),
++			[provider, state]() {
++				provider->get_user(state->user, state->error);
++			},
++			[this, state, kind, token, host]() {
++				if (!state->error.is_empty()) {
++					_set_status(state->error, true);
++					return;
++				}
++				Account &a = accounts[_kind_index(kind)];
++				a.token = token;
++				a.host = host;
++				a.user = state->user;
++				_save_accounts();
++				token_edit->set_text(String());
++				_update_ui();
++				_set_status(vformat(TTR("Signed in as %s."), state->user));
++				_refresh_repos();
++			});
++}
++
++void GitClientDock::_sign_out() {
++	accounts[provider_option->get_selected()] = Account();
++	_save_accounts();
++	repos.clear();
++	_fill_repos();
++	_update_ui();
++	_set_status(TTR("Signed out. The token was removed from this device."));
++}
++
++void GitClientDock::_refresh_repos() {
++	const String kind = _active_kind();
++	if (!_require_account(kind)) {
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	std::shared_ptr<GitProvider> provider = _make_provider(kind);
++	_run(
++			TTR("Loading repositories"),
++			[provider, state]() {
++				provider->list_repos(state->repos, state->error);
++			},
++			[this, state]() {
++				if (!state->error.is_empty()) {
++					_set_status(state->error, true);
++					return;
++				}
++				repos = state->repos;
++				_fill_repos();
++				_set_status(vformat(TTR("%d repositories."), repos.size()));
++			});
++}
++
++void GitClientDock::_new_repo_pressed() {
++	if (!_require_account(_active_kind())) {
++		return;
++	}
++	repo_dialog_is_edit = false;
++	repo_dialog->set_title(TTR("New Repository"));
++	repo_name_edit->set_text(String());
++	repo_description_edit->set_text(String());
++	repo_private_check->set_pressed(true);
++	repo_readme_check->set_visible(true);
++	repo_readme_check->set_pressed(true);
++	repo_dialog->popup_centered_clamped(Size2(420, 0) * EDSCALE, 0.9);
++	repo_name_edit->grab_focus();
++}
++
++void GitClientDock::_edit_repo_pressed() {
++	const GitRepo *repo = _selected_repo();
++	if (!repo) {
++		_set_status(TTR("Select a repository first."), true);
++		return;
++	}
++	repo_dialog_is_edit = true;
++	repo_dialog->set_title(TTR("Edit Repository"));
++	repo_name_edit->set_text(repo->name);
++	repo_description_edit->set_text(repo->description);
++	repo_private_check->set_pressed(repo->is_private);
++	repo_readme_check->set_visible(false);
++	repo_dialog->popup_centered_clamped(Size2(420, 0) * EDSCALE, 0.9);
++}
++
++void GitClientDock::_repo_dialog_confirmed() {
++	const String kind = _active_kind();
++	const String name = repo_name_edit->get_text().strip_edges();
++	const String description = repo_description_edit->get_text().strip_edges();
++	const bool is_private = repo_private_check->is_pressed();
++	const bool readme = repo_readme_check->is_pressed();
++	if (name.is_empty()) {
++		_set_status(TTR("A repository needs a name."), true);
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	std::shared_ptr<GitProvider> provider = _make_provider(kind);
++	const bool edit = repo_dialog_is_edit;
++	if (edit) {
++		const GitRepo *selected = _selected_repo();
++		if (!selected) {
++			return;
++		}
++		state->repo = *selected;
++	}
++	_run(
++			edit ? TTR("Saving repository") : TTR("Creating repository"),
++			[provider, state, name, description, is_private, readme, edit]() {
++				GitRepo result;
++				bool ok = edit ? provider->update_repo(state->repo, name, description, is_private, result, state->error) : provider->create_repo(name, description, is_private, readme, result, state->error);
++				if (ok) {
++					state->text = state->repo.id;
++					state->repo = result;
++				}
++			},
++			[this, state]() {
++				if (!state->error.is_empty()) {
++					_set_status(state->error, true);
++					return;
++				}
++				if (has_link && link.repo.id == state->text) {
++					link.repo = state->repo;
++					GitLocal::save_link(link);
++					_update_ui();
++				}
++				_set_status(vformat(TTR("Saved %s."), state->repo.full_name));
++				_refresh_repos();
++			});
++}
++
++void GitClientDock::_delete_repo_pressed() {
++	const GitRepo *repo = _selected_repo();
++	if (!repo) {
++		_set_status(TTR("Select a repository first."), true);
++		return;
++	}
++	_confirm_requested(CONFIRM_DELETE_REPO, vformat(TTR("Delete %s permanently? This removes it from the server and cannot be undone."), repo->full_name), repo->id);
++}
++
++void GitClientDock::_open_repo_pressed() {
++	const GitRepo *repo = _selected_repo();
++	if (repo && !repo->url.is_empty()) {
++		OS::get_singleton()->shell_open(repo->url);
++	}
++}
++
++void GitClientDock::_link_pressed() {
++	const GitRepo *selected = _selected_repo();
++	if (!selected) {
++		_set_status(TTR("Select a repository first."), true);
++		return;
++	}
++	const String kind = _active_kind();
++	if (!_require_account(kind)) {
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	state->repo = *selected;
++	std::shared_ptr<GitProvider> provider = _make_provider(kind);
++	const String host = accounts[_kind_index(kind)].host;
++	_run(
++			TTR("Linking project"),
++			[provider, state]() {
++				provider->list_branches(state->repo, state->branches, state->error);
++			},
++			[this, state, kind, host]() {
++				if (!state->error.is_empty()) {
++					_set_status(state->error, true);
++					return;
++				}
++				GitLocal::Link fresh;
++				fresh.provider = kind;
++				fresh.host = host;
++				fresh.repo = state->repo;
++				fresh.branch = state->repo.default_branch;
++				bool found = false;
++				for (const GitBranch &b : state->branches) {
++					if (b.name == fresh.branch) {
++						found = true;
++					}
++				}
++				if (!found && !state->branches.is_empty()) {
++					fresh.branch = state->branches[0].name;
++				}
++				link = fresh;
++				has_link = true;
++				GitLocal::save_link(link);
++				_update_ui();
++				_set_status(vformat(TTR("Linked to %s. Getting the files..."), link.repo.full_name));
++				_pull();
++			});
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Status, pull and push.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void GitClientDock::_refresh_status() {
++	if (!has_link || !_require_link()) {
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	state->link = link;
++	std::shared_ptr<GitProvider> provider = _make_provider(link.provider);
++	_run(
++			TTR("Checking changes"),
++			[provider, state]() {
++				String remote_error;
++				provider->list_branches(state->link.repo, state->branches, remote_error);
++				GitLocal::scan(state->link, state->local, state->skipped);
++				state->changes = GitLocal::compute_changes(state->link, state->local);
++			},
++			[this, state]() {
++				link.cache = state->link.cache;
++				GitLocal::save_link(link);
++				branches = state->branches;
++				changes = state->changes;
++				local_shas = state->local;
++				remote_ahead = false;
++				for (const GitBranch &b : branches) {
++					if (b.name == link.branch && !b.sha.is_empty() && b.sha != link.base_commit) {
++						remote_ahead = true;
++					}
++				}
++				_fill_branches();
++				_fill_changes();
++				_update_ui();
++				String text = changes.is_empty() ? TTR("No local changes.") : vformat(TTR("%d changed files."), changes.size());
++				if (remote_ahead) {
++					text += " " + TTR("The server has newer commits: tap Pull.");
++				}
++				if (!state->skipped.is_empty()) {
++					text += " " + vformat(TTR("%d files over 90 MB are skipped."), state->skipped.size());
++				}
++				_set_status(text);
++			});
++}
++
++void GitClientDock::_pull() {
++	if (!_require_link()) {
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	state->link = link;
++	state->text = pending_text.is_empty() ? link.branch : pending_text;
++	pending_text = String();
++	state->link.branch = state->text;
++	std::shared_ptr<GitProvider> provider = _make_provider(link.provider);
++	_run(
++			TTR("Pulling"),
++			[provider, state]() {
++				GitLocal::Link &lk = state->link;
++				Vector<GitTreeEntry> entries;
++				String head;
++				if (!provider->list_tree(lk.repo, lk.branch, entries, head, state->error)) {
++					return;
++				}
++				const Vector<String> rules = GitLocal::load_ignore_rules();
++				HashMap<String, String> remote;
++				for (const GitTreeEntry &e : entries) {
++					if (!GitLocal::is_ignored(e.path, rules)) {
++						remote[e.path] = e.sha;
++					}
++				}
++				GitLocal::scan(lk, state->local, state->skipped);
++
++				HashSet<String> paths;
++				for (const KeyValue<String, String> &kv : remote) {
++					paths.insert(kv.key);
++				}
++				for (const KeyValue<String, String> &kv : lk.base_shas) {
++					paths.insert(kv.key);
++				}
++
++				int step = 0;
++				for (const String &path : paths) {
++					step++;
++					const String *b = lk.base_shas.getptr(path);
++					const String *r = remote.getptr(path);
++					const String *l = state->local.getptr(path);
++					const String base_sha = b ? *b : String();
++					const String remote_sha = r ? *r : String();
++					const String local_sha = l ? *l : String();
++					if (base_sha == remote_sha) {
++						continue; // Unchanged on the server.
++					}
++					if (!r) {
++						if (!l) {
++							continue;
++						}
++						if (local_sha == base_sha) {
++							GitLocal::delete_project_file(path);
++							state->count_b++;
++						} else {
++							state->notes.push_back(path + " (deleted on the server, your edits kept)");
++						}
++						continue;
++					}
++					if (l && local_sha == remote_sha) {
++						continue; // Already identical.
++					}
++					const bool local_unchanged = l && local_sha == base_sha;
++					const bool new_here = !l && !b;
++					if (!(local_unchanged || new_here)) {
++						state->notes.push_back(path + " (changed in both places, your version kept)");
++						continue;
++					}
++					provider->progress(vformat("Downloading %d/%d: %s", step, paths.size(), path));
++					PackedByteArray data;
++					if (!provider->get_blob(lk.repo, remote_sha, data, state->error)) {
++						return;
++					}
++					if (GitLocal::write_project_file(path, data) != OK) {
++						state->error = "Could not write " + path;
++						return;
++					}
++					state->count_a++;
++				}
++				lk.base_shas = remote;
++				lk.base_commit = head;
++			},
++			[this, state]() {
++				if (!state->error.is_empty()) {
++					_set_status(state->error, true);
++					return;
++				}
++				link = state->link;
++				GitLocal::save_link(link);
++				EditorFileSystem::get_singleton()->scan_changes();
++				String text = vformat(TTR("Pull done: %d files updated, %d removed."), state->count_a, state->count_b);
++				if (!state->notes.is_empty()) {
++					text += "\n" + TTR("Kept your version of:") + "\n" + String("\n").join(state->notes);
++				}
++				_refresh_status();
++				_set_status(text);
++			});
++}
++
++void GitClientDock::_push() {
++	if (!_require_link()) {
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	state->link = link;
++	state->local = local_shas;
++	TreeItem *root = change_tree->get_root();
++	if (root) {
++		for (TreeItem *item = root->get_first_child(); item; item = item->get_next()) {
++			const int index = item->get_metadata(0);
++			if (item->is_checked(0) && index >= 0 && index < changes.size()) {
++				state->changes.push_back(changes[index]);
++			}
++		}
++	}
++	if (state->changes.is_empty()) {
++		_set_status(TTR("Nothing to push. Check the files you want in the Changes list."), true);
++		return;
++	}
++	String message = commit_message->get_text().strip_edges();
++	if (message.is_empty()) {
++		message = "Update from Godot mobile editor";
++	}
++	std::shared_ptr<GitProvider> provider = _make_provider(link.provider);
++	_run(
++			TTR("Pushing"),
++			[provider, state, message]() {
++				GitLocal::Link &lk = state->link;
++				Vector<GitBranch> remote_branches;
++				if (!provider->list_branches(lk.repo, remote_branches, state->error)) {
++					return;
++				}
++				String head;
++				for (const GitBranch &b : remote_branches) {
++					if (b.name == lk.branch) {
++						head = b.sha;
++					}
++				}
++				if (head != lk.base_commit) {
++					state->error = "The server has newer commits on this branch. Tap Pull first, then push again.";
++					return;
++				}
++				Vector<GitChange> to_commit;
++				for (const GitLocal::Change &c : state->changes) {
++					GitChange gc;
++					gc.path = c.path;
++					if (c.kind == GitLocal::CHANGE_DELETED) {
++						gc.action = GitChange::DELETE;
++					} else {
++						gc.action = c.kind == GitLocal::CHANGE_ADDED ? GitChange::ADD : GitChange::MODIFY;
++						gc.content = FileAccess::get_file_as_bytes("res://" + c.path);
++					}
++					to_commit.push_back(gc);
++				}
++				String new_sha;
++				if (!provider->commit(lk.repo, lk.branch, message, to_commit, new_sha, state->error)) {
++					return;
++				}
++				for (const GitLocal::Change &c : state->changes) {
++					if (c.kind == GitLocal::CHANGE_DELETED) {
++						lk.base_shas.erase(c.path);
++					} else {
++						lk.base_shas[c.path] = state->local[c.path];
++					}
++				}
++				if (!new_sha.is_empty()) {
++					lk.base_commit = new_sha;
++				}
++				state->text = new_sha;
++			},
++			[this, state]() {
++				if (!state->error.is_empty()) {
++					_set_status(state->error, true);
++					return;
++				}
++				link = state->link;
++				GitLocal::save_link(link);
++				commit_message->set_text(String());
++				_refresh_status();
++				_set_status(vformat(TTR("Pushed %d files (commit %s)."), state->changes.size(), state->text.left(7)));
++			});
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Branches and linking.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void GitClientDock::_switch_branch() {
++	if (!_require_link() || branch_option->get_item_count() == 0) {
++		return;
++	}
++	const String target = branch_option->get_item_text(branch_option->get_selected());
++	if (target == link.branch) {
++		_set_status(vformat(TTR("Already on %s."), target));
++		return;
++	}
++	pending_text = target;
++	_pull();
++}
++
++void GitClientDock::_new_branch_pressed() {
++	if (!_require_link()) {
++		return;
++	}
++	_text_requested(TEXT_NEW_BRANCH, TTR("New Branch"), "feature");
++}
++
++void GitClientDock::_delete_branch_pressed() {
++	if (!_require_link() || branch_option->get_item_count() == 0) {
++		return;
++	}
++	const String name = branch_option->get_item_text(branch_option->get_selected());
++	if (name == link.branch || name == link.repo.default_branch) {
++		_set_status(TTR("You cannot delete the branch you are on or the default branch."), true);
++		return;
++	}
++	_confirm_requested(CONFIRM_DELETE_BRANCH, vformat(TTR("Delete the branch %s on the server?"), name), name);
++}
++
++void GitClientDock::_unlink_pressed() {
++	if (!has_link) {
++		return;
++	}
++	_confirm_requested(CONFIRM_UNLINK, TTR("Unlink this project? Your files stay as they are; only the link to the repository is removed."));
++}
++
++void GitClientDock::_toggle_all_pressed() {
++	TreeItem *root = change_tree->get_root();
++	if (!root) {
++		return;
++	}
++	bool all_checked = true;
++	for (TreeItem *item = root->get_first_child(); item; item = item->get_next()) {
++		all_checked = all_checked && item->is_checked(0);
++	}
++	for (TreeItem *item = root->get_first_child(); item; item = item->get_next()) {
++		item->set_checked(0, !all_checked);
++	}
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Diff and discard.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void GitClientDock::_diff_pressed() {
++	TreeItem *item = change_tree->get_selected();
++	if (!item || !_require_link()) {
++		_set_status(TTR("Select a changed file first."), true);
++		return;
++	}
++	const int index = item->get_metadata(0);
++	if (index < 0 || index >= changes.size()) {
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	state->link = link;
++	state->changes.push_back(changes[index]);
++	std::shared_ptr<GitProvider> provider = _make_provider(link.provider);
++	_run(
++			TTR("Preparing diff"),
++			[provider, state]() {
++				const GitLocal::Change &c = state->changes[0];
++				PackedByteArray old_data;
++				PackedByteArray new_data;
++				if (c.kind != GitLocal::CHANGE_ADDED) {
++					if (!provider->get_blob(state->link.repo, state->link.base_shas[c.path], old_data, state->error)) {
++						return;
++					}
++				}
++				if (c.kind != GitLocal::CHANGE_DELETED) {
++					new_data = FileAccess::get_file_as_bytes("res://" + c.path);
++				}
++				state->text = c.path;
++				if (GitLocal::looks_binary(old_data) || GitLocal::looks_binary(new_data)) {
++					state->notes.push_back("~Binary file: no text diff to show.");
++					return;
++				}
++				bool too_large = false;
++				const Vector<GitLocal::DiffLine> lines = GitLocal::diff_lines(String::utf8((const char *)old_data.ptr(), old_data.size()), String::utf8((const char *)new_data.ptr(), new_data.size()), too_large);
++				if (too_large) {
++					state->notes.push_back("~This file is too large to compare here.");
++					return;
++				}
++				for (const GitLocal::DiffLine &l : lines) {
++					state->notes.push_back(String::chr(l.op) + l.text);
++				}
++				if (lines.is_empty()) {
++					state->notes.push_back("~No differences.");
++				}
++			},
++			[this, state]() {
++				if (!state->error.is_empty()) {
++					_set_status(state->error, true);
++					return;
++				}
++				diff_view->clear();
++				for (const String &line : state->notes) {
++					const char32_t op = line[0];
++					Color color(0.85, 0.85, 0.85);
++					if (op == '+') {
++						color = Color(0.5, 0.9, 0.55);
++					} else if (op == '-') {
++						color = Color(1.0, 0.5, 0.5);
++					} else if (op == '~') {
++						color = Color(0.6, 0.65, 0.8);
++					}
++					diff_view->push_color(color);
++					diff_view->add_text(String::chr(op == ' ' ? ' ' : op) + " " + line.substr(1));
++					diff_view->pop();
++					diff_view->add_newline();
++				}
++				diff_dialog->set_title(state->text);
++				diff_dialog->popup_centered_clamped(Size2(900, 600) * EDSCALE, 0.92);
++				_set_status(String());
++			});
++}
++
++void GitClientDock::_discard_pressed() {
++	TreeItem *item = change_tree->get_selected();
++	if (!item) {
++		_set_status(TTR("Select a changed file first."), true);
++		return;
++	}
++	const int index = item->get_metadata(0);
++	if (index < 0 || index >= changes.size()) {
++		return;
++	}
++	_confirm_requested(CONFIRM_DISCARD, vformat(TTR("Discard your changes to %s? This cannot be undone."), changes[index].path), changes[index].path);
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// History and pull requests.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void GitClientDock::_refresh_history() {
++	if (!_require_link()) {
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	state->link = link;
++	std::shared_ptr<GitProvider> provider = _make_provider(link.provider);
++	_run(
++			TTR("Loading history"),
++			[provider, state]() {
++				provider->list_commits(state->link.repo, state->link.branch, state->commits, state->error);
++			},
++			[this, state]() {
++				if (!state->error.is_empty()) {
++					_set_status(state->error, true);
++					return;
++				}
++				commits = state->commits;
++				_fill_commits();
++				_set_status(vformat(TTR("%d recent commits."), commits.size()));
++			});
++}
++
++void GitClientDock::_refresh_pulls() {
++	if (!_require_link()) {
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	state->link = link;
++	std::shared_ptr<GitProvider> provider = _make_provider(link.provider);
++	_run(
++			TTR("Loading pull requests"),
++			[provider, state]() {
++				if (provider->list_pulls(state->link.repo, state->pulls, state->error)) {
++					String ignored;
++					provider->list_branches(state->link.repo, state->branches, ignored);
++				}
++			},
++			[this, state]() {
++				if (!state->error.is_empty()) {
++					_set_status(state->error, true);
++					return;
++				}
++				pulls = state->pulls;
++				if (!state->branches.is_empty()) {
++					branches = state->branches;
++					_fill_branches();
++				}
++				_fill_pulls();
++				_set_status(vformat(TTR("%d open requests."), pulls.size()));
++			});
++}
++
++void GitClientDock::_new_pull_pressed() {
++	if (!_require_link()) {
++		return;
++	}
++	_text_requested(TEXT_NEW_PULL, TTR("New Pull / Merge Request"), vformat(TTR("Changes from %s"), link.branch));
++}
++
++void GitClientDock::_merge_pull_pressed() {
++	TreeItem *item = pull_tree->get_selected();
++	if (!item) {
++		_set_status(TTR("Select a request first."), true);
++		return;
++	}
++	const int index = item->get_metadata(0);
++	if (index >= 0 && index < pulls.size()) {
++		_confirm_requested(CONFIRM_MERGE_PR, vformat(TTR("Merge #%s (%s into %s)?"), pulls[index].id, pulls[index].source, pulls[index].target), pulls[index].id);
++	}
++}
++
++void GitClientDock::_open_pull_pressed() {
++	TreeItem *item = pull_tree->get_selected();
++	if (!item) {
++		return;
++	}
++	const int index = item->get_metadata(0);
++	if (index >= 0 && index < pulls.size() && !pulls[index].url.is_empty()) {
++		OS::get_singleton()->shell_open(pulls[index].url);
++	}
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Dialog results.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void GitClientDock::_confirm_accepted() {
++	const String pending = pending_text;
++	switch (confirm_action) {
++		case CONFIRM_DELETE_REPO: {
++			const String kind = _active_kind();
++			auto state = std::make_shared<JobState>();
++			for (const GitRepo &r : repos) {
++				if (r.id == pending) {
++					state->repo = r;
++				}
++			}
++			std::shared_ptr<GitProvider> provider = _make_provider(kind);
++			_run(
++					TTR("Deleting repository"),
++					[provider, state]() {
++						provider->delete_repo(state->repo, state->error);
++					},
++					[this, state, pending]() {
++						if (!state->error.is_empty()) {
++							_set_status(state->error, true);
++							return;
++						}
++						if (has_link && link.repo.id == pending) {
++							GitLocal::remove_link();
++							has_link = false;
++							changes.clear();
++							_fill_changes();
++						}
++						_update_ui();
++						_set_status(TTR("Repository deleted."));
++						_refresh_repos();
++					});
++		} break;
++		case CONFIRM_DISCARD: {
++			if (!_require_link()) {
++				return;
++			}
++			auto state = std::make_shared<JobState>();
++			state->link = link;
++			for (const GitLocal::Change &c : changes) {
++				if (c.path == pending) {
++					state->changes.push_back(c);
++				}
++			}
++			if (state->changes.is_empty()) {
++				return;
++			}
++			std::shared_ptr<GitProvider> provider = _make_provider(link.provider);
++			_run(
++					TTR("Discarding changes"),
++					[provider, state]() {
++						const GitLocal::Change &c = state->changes[0];
++						if (c.kind == GitLocal::CHANGE_ADDED) {
++							GitLocal::delete_project_file(c.path);
++							return;
++						}
++						PackedByteArray data;
++						if (!provider->get_blob(state->link.repo, state->link.base_shas[c.path], data, state->error)) {
++							return;
++						}
++						if (GitLocal::write_project_file(c.path, data) != OK) {
++							state->error = "Could not write " + c.path;
++						}
++					},
++					[this, state]() {
++						if (!state->error.is_empty()) {
++							_set_status(state->error, true);
++							return;
++						}
++						EditorFileSystem::get_singleton()->scan_changes();
++						_refresh_status();
++					});
++		} break;
++		case CONFIRM_DELETE_BRANCH: {
++			if (!_require_link()) {
++				return;
++			}
++			auto state = std::make_shared<JobState>();
++			state->link = link;
++			std::shared_ptr<GitProvider> provider = _make_provider(link.provider);
++			_run(
++					TTR("Deleting branch"),
++					[provider, state, pending]() {
++						provider->delete_branch(state->link.repo, pending, state->error);
++					},
++					[this, state]() {
++						if (!state->error.is_empty()) {
++							_set_status(state->error, true);
++							return;
++						}
++						_refresh_status();
++					});
++		} break;
++		case CONFIRM_UNLINK: {
++			GitLocal::remove_link();
++			has_link = false;
++			link = GitLocal::Link();
++			changes.clear();
++			branches.clear();
++			_fill_changes();
++			_fill_branches();
++			_update_ui();
++			_set_status(TTR("Project unlinked."));
++		} break;
++		case CONFIRM_MERGE_PR: {
++			if (!_require_link()) {
++				return;
++			}
++			auto state = std::make_shared<JobState>();
++			state->link = link;
++			for (const GitPullInfo &p : pulls) {
++				if (p.id == pending) {
++					state->pulls.push_back(p);
++				}
++			}
++			if (state->pulls.is_empty()) {
++				return;
++			}
++			std::shared_ptr<GitProvider> provider = _make_provider(link.provider);
++			_run(
++					TTR("Merging"),
++					[provider, state]() {
++						provider->merge_pull(state->link.repo, state->pulls[0], state->error);
++					},
++					[this, state]() {
++						if (!state->error.is_empty()) {
++							_set_status(state->error, true);
++							return;
++						}
++						_refresh_pulls();
++						_set_status(TTR("Merged. Tap Pull in the Changes tab to get the result."));
++					});
++		} break;
++	}
++}
++
++void GitClientDock::_text_accepted() {
++	const String text = text_edit->get_text().strip_edges();
++	if (text.is_empty() || !_require_link()) {
++		return;
++	}
++	auto state = std::make_shared<JobState>();
++	state->link = link;
++	std::shared_ptr<GitProvider> provider = _make_provider(link.provider);
++	if (text_action == TEXT_NEW_BRANCH) {
++		_run(
++				TTR("Creating branch"),
++				[provider, state, text]() {
++					if (state->link.base_commit.is_empty()) {
++						state->error = "Push your first commit before creating branches.";
++						return;
++					}
++					provider->create_branch(state->link.repo, text, state->link.base_commit, state->link.branch, state->error);
++				},
++				[this, state, text]() {
++					if (!state->error.is_empty()) {
++						_set_status(state->error, true);
++						return;
++					}
++					link.branch = text;
++					GitLocal::save_link(link);
++					_refresh_status();
++					_set_status(vformat(TTR("Created and switched to %s."), text));
++				});
++	} else {
++		const String target = pull_target_option->get_item_count() > 0 ? pull_target_option->get_item_text(pull_target_option->get_selected()) : link.repo.default_branch;
++		if (target == link.branch) {
++			_set_status(TTR("Pick a different target branch."), true);
++			return;
++		}
++		_run(
++				TTR("Creating request"),
++				[provider, state, text, target]() {
++					provider->create_pull(state->link.repo, text, state->link.branch, target, state->error);
++				},
++				[this, state]() {
++					if (!state->error.is_empty()) {
++						_set_status(state->error, true);
++						return;
++					}
++					_refresh_pulls();
++				});
++	}
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Construction.
++// ---------------------------------------------------------------------------------------------------------------------
++
++GitClientDock *GitClientDock::singleton = nullptr;
++
++GitClientDock::GitClientDock() {
++	singleton = this;
++	set_name(TTRC("Git"));
++	set_icon_name("VcsBranches");
++#ifdef ANDROID_ENABLED
++	set_default_slot(EditorDock::DOCK_SLOT_MAIN_SCREEN);
++	set_available_layouts(EditorDock::DOCK_LAYOUT_MAIN_SCREEN | EditorDock::DOCK_LAYOUT_HORIZONTAL | EditorDock::DOCK_LAYOUT_FLOATING);
++#else
++	set_default_slot(EditorDock::DOCK_SLOT_BOTTOM);
++	set_available_layouts(EditorDock::DOCK_LAYOUT_HORIZONTAL | EditorDock::DOCK_LAYOUT_FLOATING);
++#endif
++
++	VBoxContainer *root = memnew(VBoxContainer);
++	root->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++	add_child(root);
++
++	auto add_button = [this](Container *p_parent, const String &p_text, void (GitClientDock::*p_method)()) -> Button * {
++		Button *b = memnew(Button);
++		b->set_text(p_text);
++		b->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++		b->set_focus_mode(Control::FOCUS_NONE);
++		b->connect(SceneStringName(pressed), callable_mp(this, p_method));
++		p_parent->add_child(b);
++		return b;
++	};
++	auto add_label = [](Container *p_parent, const String &p_text) -> Label * {
++		Label *l = memnew(Label);
++		l->set_text(p_text);
++		l->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
++		l->set_custom_minimum_size(Size2(200, 0) * EDSCALE);
++		p_parent->add_child(l);
++		return l;
++	};
++	auto make_tree = [](Container *p_parent, const Vector<String> &p_titles) -> Tree * {
++		Tree *t = memnew(Tree);
++		t->set_columns(p_titles.size());
++		t->set_column_titles_visible(true);
++		for (int i = 0; i < p_titles.size(); i++) {
++			t->set_column_title(i, p_titles[i]);
++			t->set_column_expand(i, i == 0 || p_titles.size() == 2);
++		}
++		t->set_hide_root(true);
++		t->set_select_mode(Tree::SELECT_ROW);
++		t->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++		t->set_custom_minimum_size(Size2(200, 160) * EDSCALE);
++		p_parent->add_child(t);
++		return t;
++	};
++
++	header_label = memnew(Label);
++	header_label->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
++	root->add_child(header_label);
++
++	tabs = memnew(TabContainer);
++	tabs->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++	tabs->connect("tab_changed", callable_mp(this, &GitClientDock::_tab_changed));
++	root->add_child(tabs);
++
++	// Account tab.
++	{
++		ScrollContainer *scroll = memnew(ScrollContainer);
++		scroll->set_name(TTR("Account"));
++		tabs->add_child(scroll);
++		VBoxContainer *page = memnew(VBoxContainer);
++		page->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++		scroll->add_child(page);
++
++		provider_option = memnew(OptionButton);
++		provider_option->add_item("GitHub");
++		provider_option->add_item("GitLab");
++		provider_option->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++		provider_option->connect("item_selected", callable_mp(this, &GitClientDock::_provider_changed));
++		page->add_child(provider_option);
++
++		host_edit = memnew(LineEdit);
++		host_edit->set_placeholder("https://gitlab.com");
++		host_edit->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++		host_edit->set_visible(false);
++		page->add_child(host_edit);
++
++		token_edit = memnew(LineEdit);
++		token_edit->set_placeholder(TTR("Paste your access token"));
++		token_edit->set_secret(true);
++		token_edit->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++		page->add_child(token_edit);
++
++		HFlowContainer *buttons = memnew(HFlowContainer);
++		page->add_child(buttons);
++		add_button(buttons, TTR("Sign In"), &GitClientDock::_sign_in);
++		add_button(buttons, TTR("Sign Out"), &GitClientDock::_sign_out);
++
++		account_label = add_label(page, String());
++		add_label(page, TTR("GitHub: open github.com/settings/tokens, create a classic token with the repo and delete_repo permissions. GitLab: open Preferences > Access Tokens and create a token with the api scope. For a self-hosted GitLab, also enter its address above. The token is stored only on this device."));
++	}
++
++	// Repos tab.
++	{
++		VBoxContainer *page = memnew(VBoxContainer);
++		page->set_name(TTR("Repos"));
++		tabs->add_child(page);
++		HFlowContainer *buttons = memnew(HFlowContainer);
++		page->add_child(buttons);
++		add_button(buttons, TTR("Refresh"), &GitClientDock::_refresh_repos);
++		add_button(buttons, TTR("New"), &GitClientDock::_new_repo_pressed);
++		add_button(buttons, TTR("Edit"), &GitClientDock::_edit_repo_pressed);
++		add_button(buttons, TTR("Delete"), &GitClientDock::_delete_repo_pressed);
++		add_button(buttons, TTR("Open in Browser"), &GitClientDock::_open_repo_pressed);
++		Button *link_button = add_button(buttons, TTR("Link Project"), &GitClientDock::_link_pressed);
++		link_button->set_tooltip_text(TTR("Connect this project to the selected repository and download its files."));
++		Vector<String> titles;
++		titles.push_back(TTR("Repository"));
++		titles.push_back(TTR("Visibility"));
++		repo_tree = make_tree(page, titles);
++	}
++
++	// Changes tab.
++	{
++		VBoxContainer *page = memnew(VBoxContainer);
++		page->set_name(TTR("Changes"));
++		tabs->add_child(page);
++		link_label = add_label(page, String());
++
++		HFlowContainer *branch_row = memnew(HFlowContainer);
++		page->add_child(branch_row);
++		branch_option = memnew(OptionButton);
++		branch_option->set_custom_minimum_size(Size2(160, 44) * EDSCALE);
++		branch_row->add_child(branch_option);
++		add_button(branch_row, TTR("Switch"), &GitClientDock::_switch_branch);
++		add_button(branch_row, TTR("New Branch"), &GitClientDock::_new_branch_pressed);
++		add_button(branch_row, TTR("Delete Branch"), &GitClientDock::_delete_branch_pressed);
++
++		HFlowContainer *action_row = memnew(HFlowContainer);
++		page->add_child(action_row);
++		add_button(action_row, TTR("Refresh"), &GitClientDock::_refresh_status);
++		add_button(action_row, TTR("Pull"), &GitClientDock::_pull);
++		add_button(action_row, TTR("Select All/None"), &GitClientDock::_toggle_all_pressed);
++		add_button(action_row, TTR("View Diff"), &GitClientDock::_diff_pressed);
++		add_button(action_row, TTR("Discard"), &GitClientDock::_discard_pressed);
++		add_button(action_row, TTR("Unlink"), &GitClientDock::_unlink_pressed);
++
++		Vector<String> titles;
++		titles.push_back(TTR("Push"));
++		titles.push_back(TTR("File"));
++		change_tree = make_tree(page, titles);
++		change_tree->set_column_expand(0, false);
++		change_tree->set_column_custom_minimum_width(0, 64 * EDSCALE);
++		change_tree->set_column_expand(1, true);
++
++		commit_message = memnew(LineEdit);
++		commit_message->set_placeholder(TTR("Commit message"));
++		commit_message->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++		page->add_child(commit_message);
++		push_button = add_button(page, TTR("Commit and Push"), &GitClientDock::_push);
++		push_button->set_custom_minimum_size(Size2(0, 52) * EDSCALE);
++	}
++
++	// History tab.
++	{
++		VBoxContainer *page = memnew(VBoxContainer);
++		page->set_name(TTR("History"));
++		tabs->add_child(page);
++		HFlowContainer *buttons = memnew(HFlowContainer);
++		page->add_child(buttons);
++		add_button(buttons, TTR("Refresh"), &GitClientDock::_refresh_history);
++		Vector<String> titles;
++		titles.push_back(TTR("Commit"));
++		titles.push_back(TTR("Author"));
++		titles.push_back(TTR("Date"));
++		commit_tree = make_tree(page, titles);
++		commit_tree->connect("item_selected", callable_mp(this, &GitClientDock::_commit_selected));
++		commit_detail = add_label(page, String());
++	}
++
++	// Pull / merge request tab.
++	{
++		VBoxContainer *page = memnew(VBoxContainer);
++		page->set_name(TTR("Requests"));
++		tabs->add_child(page);
++		HFlowContainer *buttons = memnew(HFlowContainer);
++		page->add_child(buttons);
++		add_button(buttons, TTR("Refresh"), &GitClientDock::_refresh_pulls);
++		pull_target_option = memnew(OptionButton);
++		pull_target_option->set_custom_minimum_size(Size2(140, 44) * EDSCALE);
++		pull_target_option->set_tooltip_text(TTR("Branch the new request merges into."));
++		buttons->add_child(pull_target_option);
++		add_button(buttons, TTR("New Request"), &GitClientDock::_new_pull_pressed);
++		add_button(buttons, TTR("Merge"), &GitClientDock::_merge_pull_pressed);
++		add_button(buttons, TTR("Open in Browser"), &GitClientDock::_open_pull_pressed);
++		Vector<String> titles;
++		titles.push_back(TTR("Request"));
++		titles.push_back(TTR("Branches"));
++		titles.push_back(TTR("Author"));
++		pull_tree = make_tree(page, titles);
++	}
++
++	// Update tab: moves the fork to a newer Godot version (index 5, after the tabs above).
++	tabs->add_child(memnew(MobdotUpdatePanel));
++
++	status_label = memnew(Label);
++	status_label->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
++	status_label->set_custom_minimum_size(Size2(200, 0) * EDSCALE);
++	root->add_child(status_label);
++
++	// Dialogs.
++	repo_dialog = memnew(ConfirmationDialog);
++	{
++		VBoxContainer *box = memnew(VBoxContainer);
++		repo_dialog->add_child(box);
++		add_label(box, TTR("Name"));
++		repo_name_edit = memnew(LineEdit);
++		repo_name_edit->set_custom_minimum_size(Size2(300, 44) * EDSCALE);
++		box->add_child(repo_name_edit);
++		add_label(box, TTR("Description"));
++		repo_description_edit = memnew(LineEdit);
++		repo_description_edit->set_custom_minimum_size(Size2(300, 44) * EDSCALE);
++		box->add_child(repo_description_edit);
++		repo_private_check = memnew(CheckBox);
++		repo_private_check->set_text(TTR("Private"));
++		box->add_child(repo_private_check);
++		repo_readme_check = memnew(CheckBox);
++		repo_readme_check->set_text(TTR("Add a README"));
++		box->add_child(repo_readme_check);
++	}
++	repo_dialog->connect("confirmed", callable_mp(this, &GitClientDock::_repo_dialog_confirmed));
++	add_child(repo_dialog);
++
++	confirm_dialog = memnew(ConfirmationDialog);
++	confirm_dialog->connect("confirmed", callable_mp(this, &GitClientDock::_confirm_accepted));
++	add_child(confirm_dialog);
++
++	text_dialog = memnew(ConfirmationDialog);
++	text_edit = memnew(LineEdit);
++	text_edit->set_custom_minimum_size(Size2(300, 44) * EDSCALE);
++	text_dialog->add_child(text_edit);
++	text_dialog->connect("confirmed", callable_mp(this, &GitClientDock::_text_accepted));
++	add_child(text_dialog);
++
++	diff_dialog = memnew(AcceptDialog);
++	diff_view = memnew(RichTextLabel);
++	diff_view->set_selection_enabled(true);
++	diff_view->set_custom_minimum_size(Size2(600, 360) * EDSCALE);
++	diff_dialog->add_child(diff_view);
++	add_child(diff_dialog);
++
++	_set_status(TTR("Sign in with an access token to start."));
++}
++
++GitClientDock::~GitClientDock() {
++	if (singleton == this) {
++		singleton = nullptr;
++	}
++}
+diff --git a/editor/git_client/git_client_dock.h b/editor/git_client/git_client_dock.h
+new file mode 100644
+index 0000000..af0ce3a
+--- /dev/null
++++ b/editor/git_client/git_client_dock.h
+@@ -0,0 +1,220 @@
++/**************************************************************************/
++/*  git_client_dock.h                                                     */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "git_local.h"
++
++#include "core/object/worker_thread_pool.h"
++#include "core/os/mutex.h"
++#include "editor/docks/editor_dock.h"
++
++#include <functional>
++
++class ConfirmationDialog;
++class AcceptDialog;
++class Button;
++class CheckBox;
++class Label;
++class LineEdit;
++class OptionButton;
++class RichTextLabel;
++class TabContainer;
++class Tree;
++class VBoxContainer;
++
++// A built-in Git client for GitHub and GitLab. It talks to the hosting service through its web API, so it works on
++// phones without a git program. The project folder is linked to one repository and branch; Pull and Push move
++// only the files that changed since the last sync.
++class GitClientDock : public EditorDock {
++	GDCLASS(GitClientDock, EditorDock);
++
++	enum ConfirmAction {
++		CONFIRM_DELETE_REPO,
++		CONFIRM_DISCARD,
++		CONFIRM_DELETE_BRANCH,
++		CONFIRM_UNLINK,
++		CONFIRM_MERGE_PR,
++	};
++
++	enum TextAction {
++		TEXT_NEW_BRANCH,
++		TEXT_NEW_PULL,
++	};
++
++	struct Account {
++		String token;
++		String host;
++		String user;
++	};
++
++	struct Job {
++		GitClientDock *owner = nullptr;
++		std::function<void()> work;
++		std::function<void()> done;
++		WorkerThreadPool::TaskID task = 0;
++	};
++
++	// Data handed between the main thread and a worker thread.
++	struct JobState {
++		String error;
++		GitLocal::Link link;
++		HashMap<String, String> local;
++		Vector<String> skipped;
++		Vector<GitLocal::Change> changes;
++		Vector<GitRepo> repos;
++		Vector<GitBranch> branches;
++		Vector<GitCommitInfo> commits;
++		Vector<GitPullInfo> pulls;
++		GitRepo repo;
++		String text;
++		String user;
++		int count_a = 0;
++		int count_b = 0;
++		Vector<String> notes;
++	};
++
++	static GitClientDock *singleton;
++
++	static const int ACCOUNT_COUNT = 2;
++	Account accounts[ACCOUNT_COUNT];
++
++	GitLocal::Link link;
++	bool has_link = false;
++	Vector<GitRepo> repos;
++	Vector<GitBranch> branches;
++	Vector<GitLocal::Change> changes;
++	HashMap<String, String> local_shas;
++	Vector<GitCommitInfo> commits;
++	Vector<GitPullInfo> pulls;
++	bool remote_ahead = false;
++
++	Job *current_job = nullptr;
++	String busy_title;
++	Mutex progress_mutex;
++	String progress_text;
++
++	ConfirmAction confirm_action = CONFIRM_DELETE_REPO;
++	TextAction text_action = TEXT_NEW_BRANCH;
++	String pending_text;
++	bool repo_dialog_is_edit = false;
++
++	// Interface.
++	Label *header_label = nullptr;
++	Label *status_label = nullptr;
++	TabContainer *tabs = nullptr;
++	OptionButton *provider_option = nullptr;
++	LineEdit *host_edit = nullptr;
++	LineEdit *token_edit = nullptr;
++	Label *account_label = nullptr;
++	Tree *repo_tree = nullptr;
++	Tree *change_tree = nullptr;
++	Tree *commit_tree = nullptr;
++	Tree *pull_tree = nullptr;
++	OptionButton *branch_option = nullptr;
++	OptionButton *pull_target_option = nullptr;
++	LineEdit *commit_message = nullptr;
++	Label *link_label = nullptr;
++	Label *commit_detail = nullptr;
++	Button *push_button = nullptr;
++	ConfirmationDialog *repo_dialog = nullptr;
++	LineEdit *repo_name_edit = nullptr;
++	LineEdit *repo_description_edit = nullptr;
++	CheckBox *repo_private_check = nullptr;
++	CheckBox *repo_readme_check = nullptr;
++	ConfirmationDialog *confirm_dialog = nullptr;
++	ConfirmationDialog *text_dialog = nullptr;
++	LineEdit *text_edit = nullptr;
++	AcceptDialog *diff_dialog = nullptr;
++	RichTextLabel *diff_view = nullptr;
++
++	static void _job_thread(void *p_userdata);
++	void _job_finished();
++	void _run(const String &p_title, std::function<void()> p_work, std::function<void()> p_done);
++	void _set_progress(const String &p_text);
++	void _set_status(const String &p_text, bool p_error = false);
++
++	String _kind(int p_index) const;
++	int _kind_index(const String &p_kind) const;
++	String _active_kind() const;
++	std::shared_ptr<GitProvider> _make_provider(const String &p_kind);
++	bool _require_account(const String &p_kind);
++	bool _require_link();
++	const GitRepo *_selected_repo() const;
++	void _load_accounts();
++	void _save_accounts() const;
++	void _update_ui();
++	void _fill_repos();
++	void _fill_changes();
++	void _fill_branches();
++	void _fill_commits();
++	void _fill_pulls();
++
++	void _sign_in();
++	void _sign_out();
++	void _refresh_repos();
++	void _new_repo_pressed();
++	void _edit_repo_pressed();
++	void _delete_repo_pressed();
++	void _repo_dialog_confirmed();
++	void _link_pressed();
++	void _open_repo_pressed();
++	void _refresh_status();
++	void _pull();
++	void _push();
++	void _switch_branch();
++	void _new_branch_pressed();
++	void _delete_branch_pressed();
++	void _unlink_pressed();
++	void _toggle_all_pressed();
++	void _diff_pressed();
++	void _discard_pressed();
++	void _refresh_history();
++	void _refresh_pulls();
++	void _new_pull_pressed();
++	void _merge_pull_pressed();
++	void _open_pull_pressed();
++	void _confirm_requested(ConfirmAction p_action, const String &p_text, const String &p_pending = String());
++	void _confirm_accepted();
++	void _text_requested(TextAction p_action, const String &p_title, const String &p_default);
++	void _text_accepted();
++	void _tab_changed(int p_tab);
++	void _provider_changed(int p_index);
++	void _commit_selected();
++
++protected:
++	void _notification(int p_what);
++
++public:
++	static GitClientDock *get_singleton() { return singleton; }
++
++	GitClientDock();
++	~GitClientDock();
++};
+diff --git a/editor/git_client/git_http.cpp b/editor/git_client/git_http.cpp
+new file mode 100644
+index 0000000..1dbead3
+--- /dev/null
++++ b/editor/git_client/git_http.cpp
+@@ -0,0 +1,148 @@
++/**************************************************************************/
++/*  git_http.cpp                                                        */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "git_http.h"
++
++#include "core/crypto/crypto.h"
++#include "core/io/json.h"
++#include "core/os/os.h"
++
++String GitHttp::Response::text() const {
++	return String::utf8((const char *)body.ptr(), body.size());
++}
++
++Variant GitHttp::Response::json() const {
++	return JSON::parse_string(text());
++}
++
++String GitHttp::Response::header(const String &p_name) const {
++	const String *value = headers.getptr(p_name.to_lower());
++	return value ? *value : String();
++}
++
++GitHttp::Response GitHttp::request(HTTPClient::Method p_method, const String &p_url, const Vector<String> &p_headers, const String &p_body, int p_timeout_sec) {
++	Response res;
++	String url = p_url;
++	const CharString body = p_body.utf8();
++	const uint64_t timeout_ms = (uint64_t)p_timeout_sec * 1000;
++
++	for (int redirects = 0; redirects < 4; redirects++) {
++		String scheme, host, path, fragment;
++		int port = 0;
++		if (url.parse_url(scheme, host, port, path, fragment) != OK || host.is_empty()) {
++			res.error = "Invalid URL: " + url;
++			return res;
++		}
++		const bool use_tls = scheme == "https://";
++		if (port == 0) {
++			port = use_tls ? 443 : 80;
++		}
++		if (path.is_empty()) {
++			path = "/";
++		}
++
++		Ref<HTTPClient> client = Ref<HTTPClient>(HTTPClient::create());
++		Error err = client->connect_to_host(host, port, use_tls ? TLSOptions::client() : Ref<TLSOptions>());
++		if (err != OK) {
++			res.error = "Could not connect to " + host;
++			return res;
++		}
++
++		const uint64_t start = OS::get_singleton()->get_ticks_msec();
++		HTTPClient::Status status = client->get_status();
++		while (status == HTTPClient::STATUS_RESOLVING || status == HTTPClient::STATUS_CONNECTING) {
++			client->poll();
++			status = client->get_status();
++			OS::get_singleton()->delay_usec(2000);
++			if (OS::get_singleton()->get_ticks_msec() - start > timeout_ms) {
++				res.error = "Connection to " + host + " timed out";
++				return res;
++			}
++		}
++		if (status != HTTPClient::STATUS_CONNECTED) {
++			res.error = "Could not connect to " + host + ". Check your internet connection.";
++			return res;
++		}
++
++		err = client->request(p_method, path, p_headers, (const uint8_t *)body.get_data(), body.length());
++		if (err != OK) {
++			res.error = "Could not send the request";
++			return res;
++		}
++		while (client->get_status() == HTTPClient::STATUS_REQUESTING) {
++			client->poll();
++			OS::get_singleton()->delay_usec(2000);
++			if (OS::get_singleton()->get_ticks_msec() - start > timeout_ms) {
++				res.error = "The server did not answer in time";
++				return res;
++			}
++		}
++		if (!client->has_response()) {
++			res.error = "No answer from the server";
++			return res;
++		}
++
++		res.code = client->get_response_code();
++		res.headers.clear();
++		List<String> header_lines;
++		client->get_response_headers(&header_lines);
++		for (const String &line : header_lines) {
++			const int colon = line.find_char(':');
++			if (colon > 0) {
++				res.headers[line.substr(0, colon).strip_edges().to_lower()] = line.substr(colon + 1).strip_edges();
++			}
++		}
++
++		res.body.clear();
++		while (client->get_status() == HTTPClient::STATUS_BODY) {
++			client->poll();
++			const PackedByteArray chunk = client->read_response_body_chunk();
++			if (chunk.is_empty()) {
++				OS::get_singleton()->delay_usec(2000);
++			} else {
++				res.body.append_array(chunk);
++			}
++			if (OS::get_singleton()->get_ticks_msec() - start > timeout_ms * 4) {
++				res.error = "The download took too long";
++				return res;
++			}
++		}
++
++		const bool is_redirect = res.code == 301 || res.code == 302 || res.code == 307 || res.code == 308;
++		const String location = res.header("location");
++		if (is_redirect && !location.is_empty() && location.begins_with("http")) {
++			url = location;
++			continue;
++		}
++		return res;
++	}
++	res.error = "Too many redirects";
++	return res;
++}
+diff --git a/editor/git_client/git_http.h b/editor/git_client/git_http.h
+new file mode 100644
+index 0000000..ce7a1fc
+--- /dev/null
++++ b/editor/git_client/git_http.h
+@@ -0,0 +1,53 @@
++/**************************************************************************/
++/*  git_http.h                                                          */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "core/io/http_client.h"
++#include "core/templates/hash_map.h"
++#include "core/variant/variant.h"
++
++// Blocking HTTP requests. Call these only from a worker thread: they wait for the network.
++class GitHttp {
++public:
++	struct Response {
++		int code = 0;
++		PackedByteArray body;
++		HashMap<String, String> headers; // Header names are lower case.
++		String error; // Network level error. Empty if a response arrived.
++
++		bool ok() const { return error.is_empty() && code >= 200 && code < 300; }
++		String text() const;
++		Variant json() const;
++		String header(const String &p_name) const;
++	};
++
++	static Response request(HTTPClient::Method p_method, const String &p_url, const Vector<String> &p_headers, const String &p_body = String(), int p_timeout_sec = 60);
++};

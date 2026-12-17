@@ -1,0 +1,2027 @@
+diff --git a/editor/git_client/git_local.cpp b/editor/git_client/git_local.cpp
+new file mode 100644
+index 0000000..f2d7c60
+--- /dev/null
++++ b/editor/git_client/git_local.cpp
+@@ -0,0 +1,434 @@
++/**************************************************************************/
++/*  git_local.cpp                                                         */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "git_local.h"
++
++#include "core/crypto/crypto_core.h"
++#include "core/io/dir_access.h"
++#include "core/io/file_access.h"
++#include "core/config/project_settings.h"
++#include "core/io/json.h"
++#include "editor/file_system/editor_paths.h"
++
++struct ChangePathComparator {
++	_FORCE_INLINE_ bool operator()(const GitLocal::Change &p_a, const GitLocal::Change &p_b) const {
++		return p_a.path.naturalnocasecmp_to(p_b.path) < 0;
++	}
++};
++
++static const int64_t MAX_FILE_SIZE = 90 * 1024 * 1024; // GitHub refuses files over 100 MB.
++
++String GitLocal::blob_sha(const PackedByteArray &p_data) {
++	// Git hashes "blob <size>\0" followed by the content, so hashes match the ones the servers report.
++	const CharString header = vformat("blob %d", p_data.size()).utf8();
++	CryptoCore::SHA1Context ctx;
++	ctx.start();
++	ctx.update((const uint8_t *)header.get_data(), header.length());
++	const uint8_t zero = 0;
++	ctx.update(&zero, 1);
++	if (p_data.size() > 0) {
++		ctx.update(p_data.ptr(), p_data.size());
++	}
++	unsigned char hash[20];
++	ctx.finish(hash);
++	return String::hex_encode_buffer(hash, 20);
++}
++
++bool GitLocal::looks_binary(const PackedByteArray &p_data) {
++	const int check = MIN((int)p_data.size(), 8000);
++	for (int i = 0; i < check; i++) {
++		if (p_data[i] == 0) {
++			return true;
++		}
++	}
++	return false;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Ignore rules (a practical subset of .gitignore).
++// ---------------------------------------------------------------------------------------------------------------------
++
++Vector<String> GitLocal::load_ignore_rules() {
++	Vector<String> rules;
++	rules.push_back(".godot/");
++	rules.push_back(".git/");
++	if (FileAccess::exists("res://.gitignore")) {
++		const Vector<String> lines = FileAccess::get_file_as_string("res://.gitignore").split("\n");
++		for (const String &raw : lines) {
++			const String line = raw.strip_edges();
++			if (!line.is_empty() && !line.begins_with("#")) {
++				rules.push_back(line);
++			}
++		}
++	}
++	return rules;
++}
++
++static bool _rule_matches(const String &p_rule_in, const String &p_path) {
++	String rule = p_rule_in;
++	const bool dir_only = rule.ends_with("/");
++	if (dir_only) {
++		rule = rule.trim_suffix("/");
++	}
++	bool anchored = false;
++	if (rule.begins_with("/")) {
++		rule = rule.substr(1);
++		anchored = true;
++	} else if (rule.contains("/")) {
++		anchored = true;
++	}
++	if (rule.is_empty()) {
++		return false;
++	}
++	const bool path_is_dir = p_path.ends_with("/");
++	const Vector<String> parts = p_path.trim_suffix("/").split("/");
++	String prefix;
++	for (int i = 0; i < parts.size(); i++) {
++		prefix = i == 0 ? parts[0] : prefix + "/" + parts[i];
++		const bool part_is_dir = i < parts.size() - 1 || path_is_dir;
++		if (dir_only && !part_is_dir) {
++			continue;
++		}
++		if (anchored ? prefix.match(rule) : parts[i].match(rule)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++bool GitLocal::is_ignored(const String &p_relative_path, const Vector<String> &p_rules) {
++	bool ignored = false;
++	for (const String &raw : p_rules) {
++		if (raw.begins_with("!")) {
++			if (ignored && _rule_matches(raw.substr(1), p_relative_path)) {
++				ignored = false;
++			}
++		} else if (!ignored && _rule_matches(raw, p_relative_path)) {
++			ignored = true;
++		}
++	}
++	return ignored;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Scanning and change detection.
++// ---------------------------------------------------------------------------------------------------------------------
++
++static void _scan_directory(const String &p_dir, const String &p_relative, const Vector<String> &p_rules, GitLocal::Link &r_link, HashMap<String, String> &r_shas, Vector<String> &r_skipped) {
++	Ref<DirAccess> da = DirAccess::open(p_dir);
++	if (da.is_null()) {
++		return;
++	}
++	da->set_include_hidden(true);
++	Vector<String> files;
++	Vector<String> dirs;
++	da->list_dir_begin();
++	String name = da->get_next();
++	while (!name.is_empty()) {
++		if (name != "." && name != "..") {
++			if (da->current_is_dir()) {
++				dirs.push_back(name);
++			} else {
++				files.push_back(name);
++			}
++		}
++		name = da->get_next();
++	}
++	da->list_dir_end();
++
++	for (const String &f : files) {
++		const String rel = p_relative.is_empty() ? f : p_relative + "/" + f;
++		if (GitLocal::is_ignored(rel, p_rules)) {
++			continue;
++		}
++		const String res_path = "res://" + rel;
++		const int64_t size = FileAccess::get_size(res_path);
++		if (size > MAX_FILE_SIZE) {
++			r_skipped.push_back(rel);
++			continue;
++		}
++		const int64_t mtime = (int64_t)FileAccess::get_modified_time(res_path);
++		String sha;
++		if (r_link.cache.has(rel)) {
++			const Array entry = r_link.cache[rel];
++			if (entry.size() == 3 && (int64_t)entry[0] == mtime && (int64_t)entry[1] == size) {
++				sha = String(entry[2]);
++			}
++		}
++		if (sha.is_empty()) {
++			sha = GitLocal::blob_sha(FileAccess::get_file_as_bytes(res_path));
++			Array entry;
++			entry.push_back(mtime);
++			entry.push_back(size);
++			entry.push_back(sha);
++			r_link.cache[rel] = entry;
++		}
++		r_shas[rel] = sha;
++	}
++	for (const String &d : dirs) {
++		const String rel = p_relative.is_empty() ? d : p_relative + "/" + d;
++		if (GitLocal::is_ignored(rel + "/", p_rules)) {
++			continue;
++		}
++		_scan_directory(p_dir.path_join(d), rel, p_rules, r_link, r_shas, r_skipped);
++	}
++}
++
++void GitLocal::scan(Link &r_link, HashMap<String, String> &r_shas, Vector<String> &r_skipped) {
++	const Vector<String> rules = load_ignore_rules();
++	_scan_directory("res://", "", rules, r_link, r_shas, r_skipped);
++}
++
++Vector<GitLocal::Change> GitLocal::compute_changes(const Link &p_link, const HashMap<String, String> &p_local) {
++	Vector<Change> changes;
++	for (const KeyValue<String, String> &kv : p_local) {
++		const String *base = p_link.base_shas.getptr(kv.key);
++		if (!base) {
++			Change c;
++			c.path = kv.key;
++			c.kind = CHANGE_ADDED;
++			changes.push_back(c);
++		} else if (*base != kv.value) {
++			Change c;
++			c.path = kv.key;
++			c.kind = CHANGE_MODIFIED;
++			changes.push_back(c);
++		}
++	}
++	for (const KeyValue<String, String> &kv : p_link.base_shas) {
++		if (!p_local.has(kv.key)) {
++			Change c;
++			c.path = kv.key;
++			c.kind = CHANGE_DELETED;
++			changes.push_back(c);
++		}
++	}
++	changes.sort_custom<ChangePathComparator>();
++	return changes;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Link file.
++// ---------------------------------------------------------------------------------------------------------------------
++
++String GitLocal::link_path() {
++	return EditorPaths::get_singleton()->get_project_settings_dir().path_join("git_link.json");
++}
++
++bool GitLocal::load_link(Link &r_link) {
++	if (!FileAccess::exists(link_path())) {
++		return false;
++	}
++	const Variant parsed = JSON::parse_string(FileAccess::get_file_as_string(link_path()));
++	if (parsed.get_type() != Variant::DICTIONARY) {
++		return false;
++	}
++	const Dictionary d = parsed;
++	r_link = Link();
++	r_link.provider = d.get("provider", "");
++	r_link.host = d.get("host", "");
++	r_link.branch = d.get("branch", "");
++	r_link.base_commit = d.get("base_commit", "");
++	const Dictionary repo = d.get("repo", Dictionary());
++	r_link.repo.id = repo.get("id", "");
++	r_link.repo.full_name = repo.get("full_name", "");
++	r_link.repo.name = repo.get("name", "");
++	r_link.repo.description = repo.get("description", "");
++	r_link.repo.is_private = repo.get("private", false);
++	r_link.repo.default_branch = repo.get("default_branch", "main");
++	r_link.repo.url = repo.get("url", "");
++	const Dictionary base = d.get("base_shas", Dictionary());
++	for (const Variant &key : base.keys()) {
++		r_link.base_shas[String(key)] = String(base[key]);
++	}
++	r_link.cache = d.get("cache", Dictionary());
++	return r_link.is_valid();
++}
++
++void GitLocal::save_link(const Link &p_link) {
++	Dictionary repo;
++	repo["id"] = p_link.repo.id;
++	repo["full_name"] = p_link.repo.full_name;
++	repo["name"] = p_link.repo.name;
++	repo["description"] = p_link.repo.description;
++	repo["private"] = p_link.repo.is_private;
++	repo["default_branch"] = p_link.repo.default_branch;
++	repo["url"] = p_link.repo.url;
++	Dictionary base;
++	for (const KeyValue<String, String> &kv : p_link.base_shas) {
++		base[kv.key] = kv.value;
++	}
++	Dictionary d;
++	d["provider"] = p_link.provider;
++	d["host"] = p_link.host;
++	d["branch"] = p_link.branch;
++	d["base_commit"] = p_link.base_commit;
++	d["repo"] = repo;
++	d["base_shas"] = base;
++	d["cache"] = p_link.cache;
++	Ref<FileAccess> f = FileAccess::open(link_path(), FileAccess::WRITE);
++	if (f.is_valid()) {
++		f->store_string(JSON::stringify(d));
++	}
++}
++
++void GitLocal::remove_link() {
++	if (FileAccess::exists(link_path())) {
++		DirAccess::remove_absolute(link_path());
++	}
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Writing files.
++// ---------------------------------------------------------------------------------------------------------------------
++
++Error GitLocal::write_project_file(const String &p_relative_path, const PackedByteArray &p_data) {
++	const String res_path = "res://" + p_relative_path;
++	const String dir = ProjectSettings::get_singleton()->globalize_path(res_path.get_base_dir());
++	DirAccess::make_dir_recursive_absolute(dir);
++	Error err = OK;
++	Ref<FileAccess> f = FileAccess::open(res_path, FileAccess::WRITE, &err);
++	if (f.is_null()) {
++		return err == OK ? ERR_CANT_CREATE : err;
++	}
++	f->store_buffer(p_data.ptr(), p_data.size());
++	return OK;
++}
++
++Error GitLocal::delete_project_file(const String &p_relative_path) {
++	return DirAccess::remove_absolute(ProjectSettings::get_singleton()->globalize_path("res://" + p_relative_path));
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Line diff (longest common subsequence, with unchanged stretches folded away).
++// ---------------------------------------------------------------------------------------------------------------------
++
++Vector<GitLocal::DiffLine> GitLocal::diff_lines(const String &p_old, const String &p_new, bool &r_too_large) {
++	r_too_large = false;
++	const Vector<String> a = p_old.split("\n", true);
++	const Vector<String> b = p_new.split("\n", true);
++
++	int start = 0;
++	while (start < a.size() && start < b.size() && a[start] == b[start]) {
++		start++;
++	}
++	int end_a = a.size();
++	int end_b = b.size();
++	while (end_a > start && end_b > start && a[end_a - 1] == b[end_b - 1]) {
++		end_a--;
++		end_b--;
++	}
++	const int n = end_a - start;
++	const int m = end_b - start;
++	if ((int64_t)(n + 1) * (m + 1) > 4000000) {
++		r_too_large = true;
++		return Vector<DiffLine>();
++	}
++
++	// lcs[i][j] = length of the common subsequence of a[start+i..] and b[start+j..].
++	Vector<int> lcs;
++	lcs.resize((n + 1) * (m + 1));
++	lcs.fill(0);
++	int *t = lcs.ptrw();
++	const int w = m + 1;
++	for (int i = n - 1; i >= 0; i--) {
++		for (int j = m - 1; j >= 0; j--) {
++			if (a[start + i] == b[start + j]) {
++				t[i * w + j] = t[(i + 1) * w + j + 1] + 1;
++			} else {
++				t[i * w + j] = MAX(t[(i + 1) * w + j], t[i * w + j + 1]);
++			}
++		}
++	}
++
++	Vector<DiffLine> ops;
++	for (int i = 0; i < start; i++) {
++		DiffLine l;
++		l.op = ' ';
++		l.text = a[i];
++		ops.push_back(l);
++	}
++	int i = 0;
++	int j = 0;
++	while (i < n || j < m) {
++		DiffLine l;
++		if (i < n && j < m && a[start + i] == b[start + j]) {
++			l.op = ' ';
++			l.text = a[start + i];
++			i++;
++			j++;
++		} else if (j < m && (i >= n || t[i * w + j + 1] >= t[(i + 1) * w + j])) {
++			l.op = '+';
++			l.text = b[start + j];
++			j++;
++		} else {
++			l.op = '-';
++			l.text = a[start + i];
++			i++;
++		}
++		ops.push_back(l);
++	}
++	for (int k = end_a; k < a.size(); k++) {
++		DiffLine l;
++		l.op = ' ';
++		l.text = a[k];
++		ops.push_back(l);
++	}
++
++	// Keep three lines of context around each change and fold the rest.
++	const int context = 3;
++	Vector<bool> keep;
++	keep.resize(ops.size());
++	keep.fill(false);
++	for (int k = 0; k < ops.size(); k++) {
++		if (ops[k].op != ' ') {
++			for (int c = MAX(0, k - context); c <= MIN(ops.size() - 1, k + context); c++) {
++				keep.write[c] = true;
++			}
++		}
++	}
++	Vector<DiffLine> result;
++	int skipped = 0;
++	for (int k = 0; k < ops.size(); k++) {
++		if (keep[k]) {
++			if (skipped > 0) {
++				DiffLine gap;
++				gap.op = '~';
++				gap.text = vformat("... %d unchanged lines ...", skipped);
++				result.push_back(gap);
++				skipped = 0;
++			}
++			result.push_back(ops[k]);
++		} else {
++			skipped++;
++		}
++	}
++	return result;
++}
+diff --git a/editor/git_client/git_local.h b/editor/git_client/git_local.h
+new file mode 100644
+index 0000000..11f2b5e
+--- /dev/null
++++ b/editor/git_client/git_local.h
+@@ -0,0 +1,87 @@
++/**************************************************************************/
++/*  git_local.h                                                           */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "git_provider.h"
++
++// Local side of the Git client: finds which project files changed since the last sync, applies .gitignore rules
++// and compares text. A "link" ties the project folder to one repository and branch and remembers the file hashes
++// of the last sync (the base), so pushing and pulling only move what changed.
++class GitLocal {
++public:
++	struct Link {
++		String provider; // "github" or "gitlab".
++		String host;
++		GitRepo repo;
++		String branch;
++		String base_commit; // Commit that was last synced. Empty if the repository was empty.
++		HashMap<String, String> base_shas; // File path -> blob hash at base_commit.
++		Dictionary cache; // File path -> [modified time, size, blob hash], to avoid hashing unchanged files.
++
++		bool is_valid() const { return !repo.id.is_empty() && !provider.is_empty(); }
++	};
++
++	enum ChangeKind {
++		CHANGE_ADDED,
++		CHANGE_MODIFIED,
++		CHANGE_DELETED,
++	};
++
++	struct Change {
++		String path;
++		int kind = CHANGE_ADDED;
++	};
++
++	struct DiffLine {
++		char32_t op = ' '; // ' ' same, '+' added, '-' removed, '~' skipped lines.
++		String text;
++	};
++
++	static String blob_sha(const PackedByteArray &p_data);
++	static bool looks_binary(const PackedByteArray &p_data);
++
++	static Vector<String> load_ignore_rules();
++	static bool is_ignored(const String &p_relative_path, const Vector<String> &p_rules);
++
++	// Hashes every project file that is not ignored. Updates the cache in the link.
++	static void scan(Link &r_link, HashMap<String, String> &r_shas, Vector<String> &r_skipped);
++	static Vector<Change> compute_changes(const Link &p_link, const HashMap<String, String> &p_local);
++
++	static String link_path();
++	static bool load_link(Link &r_link);
++	static void save_link(const Link &p_link);
++	static void remove_link();
++
++	static Vector<DiffLine> diff_lines(const String &p_old, const String &p_new, bool &r_too_large);
++
++	static Error write_project_file(const String &p_relative_path, const PackedByteArray &p_data);
++	static Error delete_project_file(const String &p_relative_path);
++};
+diff --git a/editor/git_client/git_provider.cpp b/editor/git_client/git_provider.cpp
+new file mode 100644
+index 0000000..ba00b7f
+--- /dev/null
++++ b/editor/git_client/git_provider.cpp
+@@ -0,0 +1,737 @@
++/**************************************************************************/
++/*  git_provider.cpp                                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "git_provider.h"
++
++#include "core/crypto/crypto_core.h"
++#include "core/io/json.h"
++#include "core/math/math_funcs.h"
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Shared helpers.
++// ---------------------------------------------------------------------------------------------------------------------
++
++String GitProvider::as_string(const Variant &p_value) {
++	if (p_value.get_type() == Variant::NIL) {
++		return String();
++	}
++	if (p_value.get_type() == Variant::FLOAT) {
++		// Godot's JSON parser returns every number as a float; keep ids like 123 from becoming "123.0".
++		double d = p_value;
++		if (d == Math::floor(d) && Math::abs(d) < 9.0e15) {
++			return itos((int64_t)d);
++		}
++	}
++	return String(p_value);
++}
++
++String GitProvider::base64_encode(const PackedByteArray &p_data) {
++	return CryptoCore::b64_encode_str(p_data.ptr(), p_data.size());
++}
++
++PackedByteArray GitProvider::base64_decode(const String &p_text) {
++	const CharString clean = p_text.replace("\n", "").replace("\r", "").utf8();
++	PackedByteArray out;
++	out.resize(clean.length() / 4 * 3 + 4);
++	size_t written = 0;
++	if (CryptoCore::b64_decode(out.ptrw(), out.size(), &written, (const uint8_t *)clean.get_data(), clean.length()) != OK) {
++		return PackedByteArray();
++	}
++	out.resize(written);
++	return out;
++}
++
++GitHttp::Response GitProvider::call(HTTPClient::Method p_method, const String &p_path, const Variant &p_body) const {
++	Vector<String> headers = auth_headers();
++	headers.push_back("User-Agent: Godot-Mobile-Git");
++	String body;
++	if (p_body.get_type() != Variant::NIL) {
++		headers.push_back("Content-Type: application/json");
++		body = JSON::stringify(p_body);
++	}
++	return GitHttp::request(p_method, api_base() + p_path, headers, body);
++}
++
++String GitProvider::error_text(const GitHttp::Response &p_response) {
++	if (!p_response.error.is_empty()) {
++		return p_response.error;
++	}
++	String message;
++	const Variant parsed = p_response.json();
++	if (parsed.get_type() == Variant::DICTIONARY) {
++		const Dictionary d = parsed;
++		if (d.has("message")) {
++			message = as_string(d["message"]);
++		} else if (d.has("error_description")) {
++			message = as_string(d["error_description"]);
++		} else if (d.has("error")) {
++			message = as_string(d["error"]);
++		}
++	}
++	if (message.is_empty()) {
++		message = p_response.text().left(160);
++	}
++	String hint;
++	if (p_response.code == 401) {
++		hint = " Your token may be wrong or expired.";
++	} else if (p_response.code == 403) {
++		hint = " The token may be missing a permission (scope).";
++	} else if (p_response.code == 404) {
++		hint = " Not found, or the token cannot see it.";
++	}
++	return vformat("HTTP %d: %s.%s", p_response.code, message, hint);
++}
++
++bool GitProvider::check(const GitHttp::Response &p_response, String &r_error) {
++	if (p_response.ok()) {
++		return true;
++	}
++	r_error = error_text(p_response);
++	return false;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// GitHub.
++// ---------------------------------------------------------------------------------------------------------------------
++
++class GitHubProvider : public GitProvider {
++	String api_base() const override { return "https://api.github.com"; }
++
++	Vector<String> auth_headers() const override {
++		Vector<String> h;
++		h.push_back("Authorization: Bearer " + token);
++		h.push_back("Accept: application/vnd.github+json");
++		h.push_back("X-GitHub-Api-Version: 2022-11-28");
++		return h;
++	}
++
++	static GitRepo parse_repo(const Dictionary &p_d) {
++		GitRepo r;
++		r.full_name = as_string(p_d.get("full_name", ""));
++		r.id = r.full_name;
++		r.name = as_string(p_d.get("name", ""));
++		r.description = as_string(p_d.get("description", Variant()));
++		r.is_private = p_d.get("private", false);
++		r.default_branch = as_string(p_d.get("default_branch", "main"));
++		r.url = as_string(p_d.get("html_url", ""));
++		return r;
++	}
++
++	bool upload_blob(const GitRepo &p_repo, const PackedByteArray &p_data, String &r_sha, String &r_error) {
++		Dictionary body;
++		body["content"] = base64_encode(p_data);
++		body["encoding"] = "base64";
++		const GitHttp::Response r = call(HTTPClient::METHOD_POST, "/repos/" + p_repo.id + "/git/blobs", body);
++		if (!check(r, r_error)) {
++			return false;
++		}
++		r_sha = as_string(Dictionary(r.json()).get("sha", ""));
++		return true;
++	}
++
++public:
++	String get_name() const override { return "GitHub"; }
++	String get_default_host() const override { return "https://github.com"; }
++
++	GitHubProvider(const String &p_token) { token = p_token; }
++
++	bool get_user(String &r_login, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, "/user");
++		if (!check(r, r_error)) {
++			return false;
++		}
++		r_login = as_string(Dictionary(r.json()).get("login", ""));
++		return true;
++	}
++
++	bool list_repos(Vector<GitRepo> &r_repos, String &r_error) override {
++		for (int page = 1; page <= 5; page++) {
++			const GitHttp::Response r = call(HTTPClient::METHOD_GET, vformat("/user/repos?per_page=100&sort=updated&page=%d", page));
++			if (!check(r, r_error)) {
++				return false;
++			}
++			const Array items = r.json();
++			for (int i = 0; i < items.size(); i++) {
++				r_repos.push_back(parse_repo(items[i]));
++			}
++			if (items.size() < 100) {
++				break;
++			}
++		}
++		return true;
++	}
++
++	bool create_repo(const String &p_name, const String &p_description, bool p_private, bool p_readme, GitRepo &r_repo, String &r_error) override {
++		Dictionary body;
++		body["name"] = p_name;
++		body["description"] = p_description;
++		body["private"] = p_private;
++		body["auto_init"] = p_readme;
++		const GitHttp::Response r = call(HTTPClient::METHOD_POST, "/user/repos", body);
++		if (!check(r, r_error)) {
++			return false;
++		}
++		r_repo = parse_repo(r.json());
++		return true;
++	}
++
++	bool update_repo(const GitRepo &p_repo, const String &p_name, const String &p_description, bool p_private, GitRepo &r_repo, String &r_error) override {
++		Dictionary body;
++		body["name"] = p_name;
++		body["description"] = p_description;
++		body["private"] = p_private;
++		const GitHttp::Response r = call(HTTPClient::METHOD_PATCH, "/repos/" + p_repo.id, body);
++		if (!check(r, r_error)) {
++			return false;
++		}
++		r_repo = parse_repo(r.json());
++		return true;
++	}
++
++	bool delete_repo(const GitRepo &p_repo, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_DELETE, "/repos/" + p_repo.id);
++		return check(r, r_error);
++	}
++
++	bool list_branches(const GitRepo &p_repo, Vector<GitBranch> &r_branches, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, "/repos/" + p_repo.id + "/branches?per_page=100");
++		if (!check(r, r_error)) {
++			return false;
++		}
++		const Array items = r.json();
++		for (int i = 0; i < items.size(); i++) {
++			const Dictionary d = items[i];
++			GitBranch b;
++			b.name = as_string(d.get("name", ""));
++			b.sha = as_string(Dictionary(d.get("commit", Dictionary())).get("sha", ""));
++			r_branches.push_back(b);
++		}
++		return true;
++	}
++
++	bool create_branch(const GitRepo &p_repo, const String &p_name, const String &p_from_sha, const String &p_from_branch, String &r_error) override {
++		Dictionary body;
++		body["ref"] = "refs/heads/" + p_name;
++		body["sha"] = p_from_sha;
++		const GitHttp::Response r = call(HTTPClient::METHOD_POST, "/repos/" + p_repo.id + "/git/refs", body);
++		return check(r, r_error);
++	}
++
++	bool delete_branch(const GitRepo &p_repo, const String &p_name, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_DELETE, "/repos/" + p_repo.id + "/git/refs/heads/" + p_name);
++		return check(r, r_error);
++	}
++
++	bool list_tree(const GitRepo &p_repo, const String &p_branch, Vector<GitTreeEntry> &r_entries, String &r_head_sha, String &r_error) override {
++		r_head_sha = String();
++		const GitHttp::Response head = call(HTTPClient::METHOD_GET, "/repos/" + p_repo.id + "/branches/" + p_branch);
++		if (head.code == 404 || head.code == 409) {
++			return true; // Empty repository or a branch that does not exist yet.
++		}
++		if (!check(head, r_error)) {
++			return false;
++		}
++		const Dictionary commit = Dictionary(head.json()).get("commit", Dictionary());
++		r_head_sha = as_string(commit.get("sha", ""));
++		const String tree_sha = as_string(Dictionary(Dictionary(commit.get("commit", Dictionary())).get("tree", Dictionary())).get("sha", ""));
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, "/repos/" + p_repo.id + "/git/trees/" + tree_sha + "?recursive=1");
++		if (!check(r, r_error)) {
++			return false;
++		}
++		const Dictionary d = r.json();
++		if ((bool)d.get("truncated", false)) {
++			r_error = "This repository is too large to list through the GitHub API.";
++			return false;
++		}
++		const Array items = d.get("tree", Array());
++		for (int i = 0; i < items.size(); i++) {
++			const Dictionary e = items[i];
++			if (as_string(e.get("type", "")) == "blob") {
++				GitTreeEntry entry;
++				entry.path = as_string(e.get("path", ""));
++				entry.sha = as_string(e.get("sha", ""));
++				r_entries.push_back(entry);
++			}
++		}
++		return true;
++	}
++
++	bool get_blob(const GitRepo &p_repo, const String &p_sha, PackedByteArray &r_data, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, "/repos/" + p_repo.id + "/git/blobs/" + p_sha);
++		if (!check(r, r_error)) {
++			return false;
++		}
++		r_data = base64_decode(as_string(Dictionary(r.json()).get("content", "")));
++		return true;
++	}
++
++	bool commit(const GitRepo &p_repo, const String &p_branch, const String &p_message, const Vector<GitChange> &p_changes, String &r_new_sha, String &r_error) override {
++		Vector<GitChange> changes = p_changes;
++
++		const GitHttp::Response head = call(HTTPClient::METHOD_GET, "/repos/" + p_repo.id + "/branches/" + p_branch);
++		String head_sha;
++		String tree_sha;
++		if (head.ok()) {
++			const Dictionary commit = Dictionary(head.json()).get("commit", Dictionary());
++			head_sha = as_string(commit.get("sha", ""));
++			tree_sha = as_string(Dictionary(Dictionary(commit.get("commit", Dictionary())).get("tree", Dictionary())).get("sha", ""));
++		} else {
++			// An empty repository has no branch at all. The contents API can create the very first commit.
++			const GitHttp::Response all = call(HTTPClient::METHOD_GET, "/repos/" + p_repo.id + "/branches?per_page=1");
++			if (!all.ok() || !Array(all.json()).is_empty()) {
++				r_error = error_text(head);
++				return false;
++			}
++			int first = -1;
++			for (int i = 0; i < changes.size(); i++) {
++				if (changes[i].action != GitChange::DELETE) {
++					first = i;
++					break;
++				}
++			}
++			if (first < 0) {
++				r_error = "There is nothing to commit.";
++				return false;
++			}
++			Dictionary body;
++			body["message"] = p_message;
++			body["content"] = base64_encode(changes[first].content);
++			const GitHttp::Response put = call(HTTPClient::METHOD_PUT, "/repos/" + p_repo.id + "/contents/" + changes[first].path, body);
++			if (!check(put, r_error)) {
++				return false;
++			}
++			head_sha = as_string(Dictionary(Dictionary(put.json()).get("commit", Dictionary())).get("sha", ""));
++			r_new_sha = head_sha;
++			changes.remove_at(first);
++			if (changes.is_empty()) {
++				return true;
++			}
++			const GitHttp::Response created = call(HTTPClient::METHOD_GET, "/repos/" + p_repo.id);
++			const String default_branch = as_string(Dictionary(created.json()).get("default_branch", "main"));
++			if (default_branch != p_branch) {
++				String err;
++				if (!create_branch(p_repo, p_branch, head_sha, default_branch, err)) {
++					r_error = err;
++					return false;
++				}
++			}
++			const GitHttp::Response again = call(HTTPClient::METHOD_GET, "/repos/" + p_repo.id + "/branches/" + p_branch);
++			if (!check(again, r_error)) {
++				return false;
++			}
++			const Dictionary commit = Dictionary(again.json()).get("commit", Dictionary());
++			head_sha = as_string(commit.get("sha", ""));
++			tree_sha = as_string(Dictionary(Dictionary(commit.get("commit", Dictionary())).get("tree", Dictionary())).get("sha", ""));
++		}
++
++		Array entries;
++		for (int i = 0; i < changes.size(); i++) {
++			if (progress) {
++				progress(vformat("Uploading %d/%d: %s", i + 1, changes.size(), changes[i].path));
++			}
++			Dictionary entry;
++			entry["path"] = changes[i].path;
++			entry["mode"] = "100644";
++			entry["type"] = "blob";
++			if (changes[i].action == GitChange::DELETE) {
++				entry["sha"] = Variant();
++			} else {
++				String blob_sha;
++				if (!upload_blob(p_repo, changes[i].content, blob_sha, r_error)) {
++					return false;
++				}
++				entry["sha"] = blob_sha;
++			}
++			entries.push_back(entry);
++		}
++
++		if (progress) {
++			progress("Creating commit...");
++		}
++		Dictionary tree_body;
++		tree_body["base_tree"] = tree_sha;
++		tree_body["tree"] = entries;
++		const GitHttp::Response tree = call(HTTPClient::METHOD_POST, "/repos/" + p_repo.id + "/git/trees", tree_body);
++		if (!check(tree, r_error)) {
++			return false;
++		}
++		Dictionary commit_body;
++		commit_body["message"] = p_message;
++		commit_body["tree"] = as_string(Dictionary(tree.json()).get("sha", ""));
++		Array parents;
++		parents.push_back(head_sha);
++		commit_body["parents"] = parents;
++		const GitHttp::Response commit = call(HTTPClient::METHOD_POST, "/repos/" + p_repo.id + "/git/commits", commit_body);
++		if (!check(commit, r_error)) {
++			return false;
++		}
++		r_new_sha = as_string(Dictionary(commit.json()).get("sha", ""));
++		Dictionary ref_body;
++		ref_body["sha"] = r_new_sha;
++		ref_body["force"] = false;
++		const GitHttp::Response ref = call(HTTPClient::METHOD_PATCH, "/repos/" + p_repo.id + "/git/refs/heads/" + p_branch, ref_body);
++		return check(ref, r_error);
++	}
++
++	bool list_commits(const GitRepo &p_repo, const String &p_branch, Vector<GitCommitInfo> &r_commits, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, "/repos/" + p_repo.id + "/commits?per_page=50&sha=" + p_branch.uri_encode());
++		if (r.code == 409) {
++			return true; // Empty repository.
++		}
++		if (!check(r, r_error)) {
++			return false;
++		}
++		const Array items = r.json();
++		for (int i = 0; i < items.size(); i++) {
++			const Dictionary d = items[i];
++			const Dictionary c = d.get("commit", Dictionary());
++			const Dictionary author = c.get("author", Dictionary());
++			GitCommitInfo info;
++			info.sha = as_string(d.get("sha", ""));
++			info.message = as_string(c.get("message", ""));
++			info.author = as_string(author.get("name", ""));
++			info.date = as_string(author.get("date", ""));
++			r_commits.push_back(info);
++		}
++		return true;
++	}
++
++	bool list_pulls(const GitRepo &p_repo, Vector<GitPullInfo> &r_pulls, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, "/repos/" + p_repo.id + "/pulls?state=open&per_page=50");
++		if (!check(r, r_error)) {
++			return false;
++		}
++		const Array items = r.json();
++		for (int i = 0; i < items.size(); i++) {
++			const Dictionary d = items[i];
++			GitPullInfo p;
++			p.id = as_string(d.get("number", ""));
++			p.title = as_string(d.get("title", ""));
++			p.source = as_string(Dictionary(d.get("head", Dictionary())).get("ref", ""));
++			p.target = as_string(Dictionary(d.get("base", Dictionary())).get("ref", ""));
++			p.author = as_string(Dictionary(d.get("user", Dictionary())).get("login", ""));
++			p.url = as_string(d.get("html_url", ""));
++			r_pulls.push_back(p);
++		}
++		return true;
++	}
++
++	bool create_pull(const GitRepo &p_repo, const String &p_title, const String &p_source, const String &p_target, String &r_error) override {
++		Dictionary body;
++		body["title"] = p_title;
++		body["head"] = p_source;
++		body["base"] = p_target;
++		const GitHttp::Response r = call(HTTPClient::METHOD_POST, "/repos/" + p_repo.id + "/pulls", body);
++		return check(r, r_error);
++	}
++
++	bool merge_pull(const GitRepo &p_repo, const GitPullInfo &p_pull, String &r_error) override {
++		Dictionary body;
++		body["merge_method"] = "merge";
++		const GitHttp::Response r = call(HTTPClient::METHOD_PUT, "/repos/" + p_repo.id + "/pulls/" + p_pull.id + "/merge", body);
++		return check(r, r_error);
++	}
++};
++
++// ---------------------------------------------------------------------------------------------------------------------
++// GitLab (gitlab.com or a self-hosted server).
++// ---------------------------------------------------------------------------------------------------------------------
++
++class GitLabProvider : public GitProvider {
++	String api_base() const override { return host + "/api/v4"; }
++
++	Vector<String> auth_headers() const override {
++		Vector<String> h;
++		h.push_back("PRIVATE-TOKEN: " + token);
++		return h;
++	}
++
++	static GitRepo parse_repo(const Dictionary &p_d) {
++		GitRepo r;
++		r.id = as_string(p_d.get("id", ""));
++		r.full_name = as_string(p_d.get("path_with_namespace", ""));
++		r.name = as_string(p_d.get("name", ""));
++		r.description = as_string(p_d.get("description", Variant()));
++		r.is_private = as_string(p_d.get("visibility", "private")) != "public";
++		r.default_branch = as_string(p_d.get("default_branch", "main"));
++		r.url = as_string(p_d.get("web_url", ""));
++		return r;
++	}
++
++	static String project_path(const GitRepo &p_repo) { return "/projects/" + p_repo.id; }
++
++public:
++	String get_name() const override { return "GitLab"; }
++	String get_default_host() const override { return "https://gitlab.com"; }
++
++	GitLabProvider(const String &p_token, const String &p_host) {
++		token = p_token;
++		String h = p_host.strip_edges();
++		if (h.is_empty()) {
++			h = "https://gitlab.com";
++		} else if (!h.contains("://")) {
++			h = "https://" + h;
++		}
++		// Keep only scheme + host, so "https://gitlab.com/user" still works.
++		int scheme_end = h.find("://") + 3;
++		int slash = h.find_char('/', scheme_end);
++		host = slash == -1 ? h : h.substr(0, slash);
++	}
++
++	bool get_user(String &r_login, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, "/user");
++		if (!check(r, r_error)) {
++			return false;
++		}
++		r_login = as_string(Dictionary(r.json()).get("username", ""));
++		return true;
++	}
++
++	bool list_repos(Vector<GitRepo> &r_repos, String &r_error) override {
++		for (int page = 1; page <= 5; page++) {
++			const GitHttp::Response r = call(HTTPClient::METHOD_GET, vformat("/projects?membership=true&per_page=100&order_by=last_activity_at&page=%d", page));
++			if (!check(r, r_error)) {
++				return false;
++			}
++			const Array items = r.json();
++			for (int i = 0; i < items.size(); i++) {
++				r_repos.push_back(parse_repo(items[i]));
++			}
++			if (items.size() < 100) {
++				break;
++			}
++		}
++		return true;
++	}
++
++	bool create_repo(const String &p_name, const String &p_description, bool p_private, bool p_readme, GitRepo &r_repo, String &r_error) override {
++		Dictionary body;
++		body["name"] = p_name;
++		body["path"] = p_name.to_lower().replace(" ", "-");
++		body["description"] = p_description;
++		body["visibility"] = p_private ? "private" : "public";
++		body["initialize_with_readme"] = p_readme;
++		const GitHttp::Response r = call(HTTPClient::METHOD_POST, "/projects", body);
++		if (!check(r, r_error)) {
++			return false;
++		}
++		r_repo = parse_repo(r.json());
++		return true;
++	}
++
++	bool update_repo(const GitRepo &p_repo, const String &p_name, const String &p_description, bool p_private, GitRepo &r_repo, String &r_error) override {
++		Dictionary body;
++		body["name"] = p_name;
++		body["description"] = p_description;
++		body["visibility"] = p_private ? "private" : "public";
++		const GitHttp::Response r = call(HTTPClient::METHOD_PUT, project_path(p_repo), body);
++		if (!check(r, r_error)) {
++			return false;
++		}
++		r_repo = parse_repo(r.json());
++		return true;
++	}
++
++	bool delete_repo(const GitRepo &p_repo, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_DELETE, project_path(p_repo));
++		return check(r, r_error);
++	}
++
++	bool list_branches(const GitRepo &p_repo, Vector<GitBranch> &r_branches, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, project_path(p_repo) + "/repository/branches?per_page=100");
++		if (!check(r, r_error)) {
++			return false;
++		}
++		const Array items = r.json();
++		for (int i = 0; i < items.size(); i++) {
++			const Dictionary d = items[i];
++			GitBranch b;
++			b.name = as_string(d.get("name", ""));
++			b.sha = as_string(Dictionary(d.get("commit", Dictionary())).get("id", ""));
++			r_branches.push_back(b);
++		}
++		return true;
++	}
++
++	bool create_branch(const GitRepo &p_repo, const String &p_name, const String &p_from_sha, const String &p_from_branch, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_POST, project_path(p_repo) + "/repository/branches?branch=" + p_name.uri_encode() + "&ref=" + (p_from_sha.is_empty() ? p_from_branch : p_from_sha).uri_encode());
++		return check(r, r_error);
++	}
++
++	bool delete_branch(const GitRepo &p_repo, const String &p_name, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_DELETE, project_path(p_repo) + "/repository/branches/" + p_name.uri_encode());
++		return check(r, r_error);
++	}
++
++	bool list_tree(const GitRepo &p_repo, const String &p_branch, Vector<GitTreeEntry> &r_entries, String &r_head_sha, String &r_error) override {
++		r_head_sha = String();
++		const GitHttp::Response head = call(HTTPClient::METHOD_GET, project_path(p_repo) + "/repository/branches/" + p_branch.uri_encode());
++		if (head.code == 404) {
++			return true; // Empty repository or a branch that does not exist yet.
++		}
++		if (!check(head, r_error)) {
++			return false;
++		}
++		r_head_sha = as_string(Dictionary(Dictionary(head.json()).get("commit", Dictionary())).get("id", ""));
++		for (int page = 1; page <= 200; page++) {
++			const GitHttp::Response r = call(HTTPClient::METHOD_GET, project_path(p_repo) + vformat("/repository/tree?recursive=true&per_page=100&page=%d&ref=", page) + p_branch.uri_encode());
++			if (!check(r, r_error)) {
++				return false;
++			}
++			const Array items = r.json();
++			for (int i = 0; i < items.size(); i++) {
++				const Dictionary e = items[i];
++				if (as_string(e.get("type", "")) == "blob") {
++					GitTreeEntry entry;
++					entry.path = as_string(e.get("path", ""));
++					entry.sha = as_string(e.get("id", ""));
++					r_entries.push_back(entry);
++				}
++			}
++			if (items.size() < 100) {
++				break;
++			}
++		}
++		return true;
++	}
++
++	bool get_blob(const GitRepo &p_repo, const String &p_sha, PackedByteArray &r_data, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, project_path(p_repo) + "/repository/blobs/" + p_sha + "/raw");
++		if (!check(r, r_error)) {
++			return false;
++		}
++		r_data = r.body;
++		return true;
++	}
++
++	bool commit(const GitRepo &p_repo, const String &p_branch, const String &p_message, const Vector<GitChange> &p_changes, String &r_new_sha, String &r_error) override {
++		// Large pushes are sent in several commits so that no single request grows too big.
++		const int max_files = 30;
++		const int64_t max_bytes = 12 * 1024 * 1024;
++		int index = 0;
++		int part = 0;
++		const int parts_estimate = MAX(1, (p_changes.size() + max_files - 1) / max_files);
++		while (index < p_changes.size()) {
++			Array actions;
++			int64_t bytes = 0;
++			while (index < p_changes.size() && actions.size() < max_files && (actions.is_empty() || bytes < max_bytes)) {
++				const GitChange &c = p_changes[index];
++				Dictionary a;
++				a["file_path"] = c.path;
++				if (c.action == GitChange::DELETE) {
++					a["action"] = "delete";
++				} else {
++					a["action"] = c.action == GitChange::ADD ? "create" : "update";
++					a["content"] = base64_encode(c.content);
++					a["encoding"] = "base64";
++					bytes += c.content.size();
++				}
++				actions.push_back(a);
++				index++;
++			}
++			part++;
++			if (progress) {
++				progress(vformat("Uploading files %d/%d...", index, p_changes.size()));
++			}
++			Dictionary body;
++			body["branch"] = p_branch;
++			body["commit_message"] = parts_estimate > 1 ? vformat("%s (part %d)", p_message, part) : p_message;
++			body["actions"] = actions;
++			const GitHttp::Response r = call(HTTPClient::METHOD_POST, project_path(p_repo) + "/repository/commits", body);
++			if (!check(r, r_error)) {
++				return false;
++			}
++			r_new_sha = as_string(Dictionary(r.json()).get("id", ""));
++		}
++		return true;
++	}
++
++	bool list_commits(const GitRepo &p_repo, const String &p_branch, Vector<GitCommitInfo> &r_commits, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, project_path(p_repo) + "/repository/commits?per_page=50&ref_name=" + p_branch.uri_encode());
++		if (r.code == 404) {
++			return true;
++		}
++		if (!check(r, r_error)) {
++			return false;
++		}
++		const Array items = r.json();
++		for (int i = 0; i < items.size(); i++) {
++			const Dictionary d = items[i];
++			GitCommitInfo info;
++			info.sha = as_string(d.get("id", ""));
++			info.message = as_string(d.get("message", d.get("title", "")));
++			info.author = as_string(d.get("author_name", ""));
++			info.date = as_string(d.get("created_at", ""));
++			r_commits.push_back(info);
++		}
++		return true;
++	}
++
++	bool list_pulls(const GitRepo &p_repo, Vector<GitPullInfo> &r_pulls, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_GET, project_path(p_repo) + "/merge_requests?state=opened&per_page=50");
++		if (!check(r, r_error)) {
++			return false;
++		}
++		const Array items = r.json();
++		for (int i = 0; i < items.size(); i++) {
++			const Dictionary d = items[i];
++			GitPullInfo p;
++			p.id = as_string(d.get("iid", ""));
++			p.title = as_string(d.get("title", ""));
++			p.source = as_string(d.get("source_branch", ""));
++			p.target = as_string(d.get("target_branch", ""));
++			p.author = as_string(Dictionary(d.get("author", Dictionary())).get("username", ""));
++			p.url = as_string(d.get("web_url", ""));
++			r_pulls.push_back(p);
++		}
++		return true;
++	}
++
++	bool create_pull(const GitRepo &p_repo, const String &p_title, const String &p_source, const String &p_target, String &r_error) override {
++		Dictionary body;
++		body["title"] = p_title;
++		body["source_branch"] = p_source;
++		body["target_branch"] = p_target;
++		const GitHttp::Response r = call(HTTPClient::METHOD_POST, project_path(p_repo) + "/merge_requests", body);
++		return check(r, r_error);
++	}
++
++	bool merge_pull(const GitRepo &p_repo, const GitPullInfo &p_pull, String &r_error) override {
++		const GitHttp::Response r = call(HTTPClient::METHOD_PUT, project_path(p_repo) + "/merge_requests/" + p_pull.id + "/merge", Dictionary());
++		return check(r, r_error);
++	}
++};
++
++std::shared_ptr<GitProvider> GitProvider::create(const String &p_kind, const String &p_token, const String &p_host) {
++	if (p_kind == "gitlab") {
++		return std::make_shared<GitLabProvider>(p_token, p_host);
++	}
++	return std::make_shared<GitHubProvider>(p_token);
++}
+diff --git a/editor/git_client/git_provider.h b/editor/git_client/git_provider.h
+new file mode 100644
+index 0000000..f4fda07
+--- /dev/null
++++ b/editor/git_client/git_provider.h
+@@ -0,0 +1,127 @@
++/**************************************************************************/
++/*  git_provider.h                                                        */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "git_http.h"
++
++#include <functional>
++#include <memory>
++
++// Plain data returned by the providers.
++struct GitRepo {
++	String id; // What the API needs in URLs: "owner/name" on GitHub, the numeric id on GitLab.
++	String full_name;
++	String name;
++	String description;
++	bool is_private = false;
++	String default_branch;
++	String url;
++};
++
++struct GitBranch {
++	String name;
++	String sha;
++};
++
++struct GitTreeEntry {
++	String path;
++	String sha; // Git blob hash.
++};
++
++struct GitCommitInfo {
++	String sha;
++	String message;
++	String author;
++	String date;
++};
++
++struct GitPullInfo {
++	String id;
++	String title;
++	String source;
++	String target;
++	String author;
++	String url;
++};
++
++struct GitChange {
++	enum Action {
++		ADD,
++		MODIFY,
++		DELETE,
++	};
++	String path;
++	int action = ADD;
++	PackedByteArray content;
++};
++
++// Everything the Git client needs from a hosting service. All calls block, so run them on a worker thread.
++// Each returns true on success. On failure r_error explains what went wrong in plain words.
++class GitProvider {
++protected:
++	String token;
++	String host;
++
++	virtual String api_base() const = 0;
++	virtual Vector<String> auth_headers() const = 0;
++
++	GitHttp::Response call(HTTPClient::Method p_method, const String &p_path, const Variant &p_body = Variant()) const;
++	static String error_text(const GitHttp::Response &p_response);
++	static bool check(const GitHttp::Response &p_response, String &r_error);
++	static String as_string(const Variant &p_value);
++	static String base64_encode(const PackedByteArray &p_data);
++	static PackedByteArray base64_decode(const String &p_text);
++
++public:
++	std::function<void(const String &)> progress;
++
++	virtual String get_name() const = 0;
++	virtual String get_default_host() const = 0;
++	virtual bool get_user(String &r_login, String &r_error) = 0;
++	virtual bool list_repos(Vector<GitRepo> &r_repos, String &r_error) = 0;
++	virtual bool create_repo(const String &p_name, const String &p_description, bool p_private, bool p_readme, GitRepo &r_repo, String &r_error) = 0;
++	virtual bool update_repo(const GitRepo &p_repo, const String &p_name, const String &p_description, bool p_private, GitRepo &r_repo, String &r_error) = 0;
++	virtual bool delete_repo(const GitRepo &p_repo, String &r_error) = 0;
++	virtual bool list_branches(const GitRepo &p_repo, Vector<GitBranch> &r_branches, String &r_error) = 0;
++	virtual bool create_branch(const GitRepo &p_repo, const String &p_name, const String &p_from_sha, const String &p_from_branch, String &r_error) = 0;
++	virtual bool delete_branch(const GitRepo &p_repo, const String &p_name, String &r_error) = 0;
++	// Lists every file of a branch. r_head_sha is empty when the repository has no commits yet.
++	virtual bool list_tree(const GitRepo &p_repo, const String &p_branch, Vector<GitTreeEntry> &r_entries, String &r_head_sha, String &r_error) = 0;
++	virtual bool get_blob(const GitRepo &p_repo, const String &p_sha, PackedByteArray &r_data, String &r_error) = 0;
++	virtual bool commit(const GitRepo &p_repo, const String &p_branch, const String &p_message, const Vector<GitChange> &p_changes, String &r_new_sha, String &r_error) = 0;
++	virtual bool list_commits(const GitRepo &p_repo, const String &p_branch, Vector<GitCommitInfo> &r_commits, String &r_error) = 0;
++	virtual bool list_pulls(const GitRepo &p_repo, Vector<GitPullInfo> &r_pulls, String &r_error) = 0;
++	virtual bool create_pull(const GitRepo &p_repo, const String &p_title, const String &p_source, const String &p_target, String &r_error) = 0;
++	virtual bool merge_pull(const GitRepo &p_repo, const GitPullInfo &p_pull, String &r_error) = 0;
++
++	static std::shared_ptr<GitProvider> create(const String &p_kind, const String &p_token, const String &p_host);
++	virtual ~GitProvider() {}
++};
+diff --git a/editor/git_client/mobdot_updater.cpp b/editor/git_client/mobdot_updater.cpp
+new file mode 100644
+index 0000000..07e733a
+--- /dev/null
++++ b/editor/git_client/mobdot_updater.cpp
+@@ -0,0 +1,612 @@
++/**************************************************************************/
++/*  mobdot_updater.cpp                                                          */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "mobdot_updater.h"
++
++#include "git_http.h"
++
++#include "core/config/engine.h"
++#include "core/io/file_access.h"
++#include "core/io/json.h"
++#include "core/object/callable_mp.h"
++#include "core/object/worker_thread_pool.h"
++#include "core/os/os.h"
++#include "editor/file_system/editor_paths.h"
++#include "editor/themes/editor_scale.h"
++#include "scene/gui/button.h"
++#include "scene/gui/check_box.h"
++#include "scene/gui/dialogs.h"
++#include "scene/gui/flow_container.h"
++#include "scene/gui/label.h"
++#include "scene/gui/line_edit.h"
++#include "scene/gui/option_button.h"
++#include "scene/gui/rich_text_label.h"
++#include "scene/main/timer.h"
++
++const char *MobdotUpdatePanel::UPSTREAM_REPO = "godotengine/godot";
++
++// ---------------------------------------------------------------------------------------------------------------------
++// GitHub helpers (blocking: worker thread only).
++// ---------------------------------------------------------------------------------------------------------------------
++
++static GitHttp::Response _gh(HTTPClient::Method p_method, const String &p_token, const String &p_path, const Variant &p_body = Variant()) {
++	Vector<String> headers;
++	headers.push_back("Authorization: Bearer " + p_token);
++	headers.push_back("Accept: application/vnd.github+json");
++	headers.push_back("X-GitHub-Api-Version: 2022-11-28");
++	headers.push_back("User-Agent: Mobdot-Updater");
++	String body;
++	if (p_body.get_type() != Variant::NIL) {
++		headers.push_back("Content-Type: application/json");
++		body = JSON::stringify(p_body);
++	}
++	return GitHttp::request(p_method, "https://api.github.com" + p_path, headers, body);
++}
++
++static String _str(const Variant &p_value) {
++	if (p_value.get_type() == Variant::NIL) {
++		return String();
++	}
++	if (p_value.get_type() == Variant::FLOAT) {
++		const double d = p_value;
++		if (d == Math::floor(d)) {
++			return itos((int64_t)d);
++		}
++	}
++	return String(p_value);
++}
++
++// What GitHub said went wrong, in plain words.
++static String _problem(const GitHttp::Response &p_response) {
++	if (!p_response.error.is_empty()) {
++		return "No connection: " + p_response.error;
++	}
++	String message;
++	const Variant parsed = p_response.json();
++	if (parsed.get_type() == Variant::DICTIONARY) {
++		message = _str(Dictionary(parsed).get("message", ""));
++	}
++	String hint;
++	if (p_response.code == 401) {
++		hint = " Your token is wrong or expired.";
++	} else if (p_response.code == 403 || p_response.code == 404) {
++		hint = " Check the repository name and that the token has the \"repo\" and \"workflow\" scopes.";
++	}
++	return vformat("GitHub error %d: %s.%s", p_response.code, message, hint);
++}
++
++// Turns "4.5.1-rc2" into a number that sorts by release order. Returns -1 for tags that are not Godot releases.
++static int64_t _tag_order(const String &p_tag) {
++	const int dash = p_tag.find_char('-');
++	if (dash <= 0) {
++		return -1;
++	}
++	const Vector<String> nums = p_tag.substr(0, dash).split(".");
++	if (nums.size() < 2 || nums.size() > 3) {
++		return -1;
++	}
++	int64_t parts[3] = { 0, 0, 0 };
++	for (int i = 0; i < nums.size(); i++) {
++		if (!nums[i].is_valid_int()) {
++			return -1;
++		}
++		parts[i] = nums[i].to_int();
++	}
++	const String stage_text = p_tag.substr(dash + 1);
++	int stage = -1;
++	int number = 0;
++	if (stage_text == "stable") {
++		stage = 3;
++	} else {
++		const char *names[] = { "dev", "beta", "rc" };
++		for (int i = 0; i < 3; i++) {
++			if (stage_text.begins_with(names[i])) {
++				const String rest = stage_text.substr(String(names[i]).length());
++				if (rest.is_valid_int()) {
++					stage = i;
++					number = rest.to_int();
++				}
++			}
++		}
++	}
++	if (stage < 0 || number > 99) {
++		return -1;
++	}
++	return (((parts[0] * 1000 + parts[1]) * 1000 + parts[2]) * 10 + stage) * 100 + number;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Jobs.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void MobdotUpdatePanel::_job_thread(void *p_userdata) {
++	Job *job = (Job *)p_userdata;
++	job->work();
++	callable_mp(job->owner, &MobdotUpdatePanel::_job_finished).call_deferred();
++}
++
++void MobdotUpdatePanel::_job_finished() {
++	Job *job = current_job;
++	if (!job) {
++		return;
++	}
++	WorkerThreadPool::get_singleton()->wait_for_task_completion(job->task);
++	std::function<void()> done = job->done;
++	memdelete(job);
++	current_job = nullptr;
++
++	String text;
++	bool error;
++	{
++		MutexLock lock(result_mutex);
++		text = result_text;
++		error = result_error;
++		result_text = String();
++	}
++	if (!text.is_empty()) {
++		_log(text, error);
++	}
++	if (done) {
++		done();
++	}
++	_update_buttons();
++}
++
++void MobdotUpdatePanel::_run(const String &p_title, std::function<void()> p_work, std::function<void()> p_done) {
++	if (current_job) {
++		_log("Still busy, please wait.", true);
++		return;
++	}
++	_log(p_title + "...");
++	Job *job = memnew(Job);
++	job->owner = this;
++	job->work = p_work;
++	job->done = p_done;
++	current_job = job;
++	_update_buttons();
++	job->task = WorkerThreadPool::get_singleton()->add_native_task(&MobdotUpdatePanel::_job_thread, job, true, p_title);
++}
++
++void MobdotUpdatePanel::_set_result(const String &p_text, bool p_error) {
++	MutexLock lock(result_mutex);
++	result_text = p_text;
++	result_error = p_error;
++}
++
++void MobdotUpdatePanel::_log(const String &p_text, bool p_error) {
++	log_label->push_color(p_error ? Color(1.0, 0.45, 0.4) : Color(0.85, 0.85, 0.85));
++	log_label->add_text(p_text);
++	log_label->pop();
++	log_label->add_newline();
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Settings.
++// ---------------------------------------------------------------------------------------------------------------------
++
++String MobdotUpdatePanel::_token() const {
++	const String path = EditorPaths::get_singleton()->get_config_dir().path_join("git_accounts.json");
++	if (!FileAccess::exists(path)) {
++		return String();
++	}
++	const Variant parsed = JSON::parse_string(FileAccess::get_file_as_string(path));
++	if (parsed.get_type() != Variant::DICTIONARY) {
++		return String();
++	}
++	const Dictionary github = Dictionary(parsed).get("github", Dictionary());
++	return _str(github.get("token", ""));
++}
++
++void MobdotUpdatePanel::_load_config() {
++	const String path = EditorPaths::get_singleton()->get_config_dir().path_join("mobdot_update.json");
++	if (!FileAccess::exists(path)) {
++		return;
++	}
++	const Variant parsed = JSON::parse_string(FileAccess::get_file_as_string(path));
++	if (parsed.get_type() != Variant::DICTIONARY) {
++		return;
++	}
++	const Dictionary d = parsed;
++	fork_repo = _str(d.get("fork", fork_repo));
++	main_branch = _str(d.get("branch", main_branch));
++	update_branch = _str(d.get("update_branch", ""));
++}
++
++void MobdotUpdatePanel::_save_config() const {
++	Dictionary d;
++	d["fork"] = fork_repo;
++	d["branch"] = main_branch;
++	d["update_branch"] = update_branch;
++	Ref<FileAccess> f = FileAccess::open(EditorPaths::get_singleton()->get_config_dir().path_join("mobdot_update.json"), FileAccess::WRITE);
++	if (f.is_valid()) {
++		f->store_string(JSON::stringify(d, "\t"));
++	}
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Actions.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void MobdotUpdatePanel::_refresh_tags_pressed() {
++	const String token = _token();
++	if (token.is_empty()) {
++		_log("Sign in to GitHub on the Account tab first.", true);
++		return;
++	}
++	_run("Looking for Godot releases", [this, token]() {
++		Vector<UpstreamTag> found;
++		for (int page = 1; page <= 8; page++) {
++			const GitHttp::Response r = _gh(HTTPClient::METHOD_GET, token, vformat("/repos/%s/git/matching-refs/tags/4.?per_page=100&page=%d", UPSTREAM_REPO, page));
++			if (!r.ok()) {
++				_set_result(_problem(r), true);
++				return;
++			}
++			const Array refs = r.json();
++			for (int i = 0; i < refs.size(); i++) {
++				const Dictionary ref = refs[i];
++				UpstreamTag t;
++				t.name = _str(ref.get("ref", "")).trim_prefix("refs/tags/");
++				t.order = _tag_order(t.name);
++				if (t.order < 0) {
++					continue;
++				}
++				const Dictionary object = ref.get("object", Dictionary());
++				t.sha = _str(object.get("sha", ""));
++				t.type = _str(object.get("type", "commit"));
++				found.push_back(t);
++			}
++			if (refs.size() < 100) {
++				break;
++			}
++		}
++		struct Newest {
++			bool operator()(const UpstreamTag &a, const UpstreamTag &b) const { return a.order > b.order; }
++		};
++		found.sort_custom<Newest>();
++		tags = found;
++		_set_result(vformat("Found %d Godot versions.", found.size()), false);
++	},
++			[this]() { _fill_tags(); });
++}
++
++void MobdotUpdatePanel::_fill_tags() {
++	tag_option->clear();
++	int shown = 0;
++	for (const UpstreamTag &t : tags) {
++		const bool stable = t.name.ends_with("-stable");
++		if (!stable && !prerelease_check->is_pressed()) {
++			continue;
++		}
++		tag_option->add_item(t.name, shown);
++		tag_option->set_item_metadata(shown, t.name);
++		if (++shown >= 15) {
++			break;
++		}
++	}
++	_update_buttons();
++}
++
++void MobdotUpdatePanel::_update_pressed() {
++	const String token = _token();
++	if (token.is_empty()) {
++		_log("Sign in to GitHub on the Account tab first.", true);
++		return;
++	}
++	if (tag_option->get_selected() < 0) {
++		_log("Tap \"Find Versions\" and pick a version first.", true);
++		return;
++	}
++	const String tag_name = tag_option->get_item_metadata(tag_option->get_selected());
++	fork_repo = fork_edit->get_text().strip_edges();
++	main_branch = branch_edit->get_text().strip_edges();
++	if (fork_repo.is_empty() || main_branch.is_empty()) {
++		_log("Fill in your fork and branch.", true);
++		return;
++	}
++	UpstreamTag tag;
++	for (const UpstreamTag &t : tags) {
++		if (t.name == tag_name) {
++			tag = t;
++		}
++	}
++	const String new_branch = "update-" + tag_name;
++	const String fork = fork_repo;
++	const String main = main_branch;
++
++	_run("Updating to " + tag_name, [this, token, tag, new_branch, fork, main]() {
++		// 1. The commit of the chosen Godot version (annotated tags point at a tag object first).
++		String commit_sha = tag.sha;
++		if (tag.type == "tag") {
++			const GitHttp::Response r = _gh(HTTPClient::METHOD_GET, token, vformat("/repos/%s/git/tags/%s", UPSTREAM_REPO, tag.sha));
++			if (!r.ok()) {
++				_set_result(_problem(r), true);
++				return;
++			}
++			commit_sha = _str(Dictionary(Dictionary(r.json()).get("object", Dictionary())).get("sha", ""));
++		}
++
++		// 2. Where the fork's own branch is now.
++		GitHttp::Response r = _gh(HTTPClient::METHOD_GET, token, vformat("/repos/%s/git/ref/heads/%s", fork, main));
++		if (!r.ok()) {
++			_set_result(_problem(r), true);
++			return;
++		}
++		const String main_sha = _str(Dictionary(Dictionary(r.json()).get("object", Dictionary())).get("sha", ""));
++
++		// 3. A new branch next to it. The current one stays exactly as it is.
++		Dictionary ref;
++		ref["ref"] = "refs/heads/" + new_branch;
++		ref["sha"] = main_sha;
++		r = _gh(HTTPClient::METHOD_POST, token, vformat("/repos/%s/git/refs", fork), ref);
++		if (!r.ok() && r.code != 422) { // 422: the branch exists from an earlier try, so reuse it.
++			_set_result(_problem(r), true);
++			return;
++		}
++
++		// 4. Merge the new Godot version in. Only upstream files change, because the mobile changes live in the patch.
++		Dictionary merge;
++		merge["base"] = new_branch;
++		merge["head"] = commit_sha;
++		merge["commit_message"] = "Update to Godot " + tag.name;
++		r = _gh(HTTPClient::METHOD_POST, token, vformat("/repos/%s/merges", fork), merge);
++		if (r.code == 409) {
++			_gh(HTTPClient::METHOD_DELETE, token, vformat("/repos/%s/git/refs/heads/%s", fork, new_branch));
++			_set_result("GitHub could not merge that version automatically (conflict). Nothing was changed. Try another version.", true);
++			return;
++		}
++		if (!r.ok() && r.code != 204) {
++			_set_result(_problem(r), true);
++			return;
++		}
++		update_branch = new_branch;
++		run_url = String();
++		apk_url = String();
++		building = true;
++		_set_result("Done. GitHub is building " + tag.name + " now (about 30 to 60 minutes). Tap \"Check Build\" to see progress.", false);
++	},
++			[this]() {
++				_save_config();
++				poll_timer->start();
++			});
++}
++
++void MobdotUpdatePanel::_status_pressed() {
++	const String token = _token();
++	if (token.is_empty() || update_branch.is_empty()) {
++		_log("Start an update first.", true);
++		return;
++	}
++	const String fork = fork_repo;
++	const String branch = update_branch;
++	_run("Checking the build", [this, token, fork, branch]() {
++		GitHttp::Response r = _gh(HTTPClient::METHOD_GET, token, vformat("/repos/%s/actions/runs?branch=%s&per_page=1", fork, branch.uri_encode()));
++		if (!r.ok()) {
++			_set_result(_problem(r), true);
++			return;
++		}
++		const Array runs = Dictionary(r.json()).get("workflow_runs", Array());
++		if (runs.is_empty()) {
++			_set_result("No build has started yet. Wait a minute and check again.", false);
++			return;
++		}
++		const Dictionary run = runs[0];
++		const String status = _str(run.get("status", ""));
++		const String conclusion = _str(run.get("conclusion", ""));
++		run_url = _str(run.get("html_url", ""));
++		if (status != "completed") {
++			_set_result("Build status: " + status + ". Still working.", false);
++			return;
++		}
++		building = false;
++		if (conclusion != "success") {
++			_set_result("The build ended with: " + conclusion + ". The patch may not fit this Godot version. Open the build page for details, or try another version.", true);
++			return;
++		}
++		r = _gh(HTTPClient::METHOD_GET, token, vformat("/repos/%s/releases?per_page=20", fork));
++		if (r.ok()) {
++			const Array releases = r.json();
++			const String prefix = "mobdot-" + branch + "-";
++			for (int i = 0; i < releases.size(); i++) {
++				const Dictionary rel = releases[i];
++				if (!_str(rel.get("tag_name", "")).begins_with(prefix)) {
++					continue;
++				}
++				const Array assets = rel.get("assets", Array());
++				if (!assets.is_empty()) {
++					apk_url = _str(Dictionary(assets[0]).get("browser_download_url", ""));
++				}
++				break;
++			}
++		}
++		if (apk_url.is_empty()) {
++			_set_result("The build finished, but no APK release was found. Open the build page to download it from there.", false);
++		} else {
++			_set_result("The build finished! Tap \"Download APK\" to install it. Your current editor stays until you install.", false);
++		}
++	},
++			[this]() {
++				if (!building) {
++					poll_timer->stop();
++				}
++			});
++}
++
++void MobdotUpdatePanel::_poll_timeout() {
++	if (!current_job && building) {
++		_status_pressed();
++	}
++}
++
++void MobdotUpdatePanel::_open_run_pressed() {
++	if (!run_url.is_empty()) {
++		OS::get_singleton()->shell_open(run_url);
++	} else if (!update_branch.is_empty()) {
++		OS::get_singleton()->shell_open(vformat("https://github.com/%s/actions", fork_repo));
++	}
++}
++
++void MobdotUpdatePanel::_open_apk_pressed() {
++	if (!apk_url.is_empty()) {
++		OS::get_singleton()->shell_open(apk_url);
++	}
++}
++
++void MobdotUpdatePanel::_adopt_pressed() {
++	if (update_branch.is_empty()) {
++		return;
++	}
++	confirm_dialog->set_text(vformat("Make \"%s\" your main version (\"%s\")?\n\nDo this only after you installed the new build and it works. The old state stays in the repository history.", update_branch, main_branch));
++	confirm_dialog->popup_centered(Size2(420, 0) * EDSCALE);
++}
++
++void MobdotUpdatePanel::_adopt_confirmed() {
++	const String token = _token();
++	const String fork = fork_repo;
++	const String main = main_branch;
++	const String branch = update_branch;
++	_run("Switching your main version", [this, token, fork, main, branch]() {
++		GitHttp::Response r = _gh(HTTPClient::METHOD_GET, token, vformat("/repos/%s/git/ref/heads/%s", fork, branch));
++		if (!r.ok()) {
++			_set_result(_problem(r), true);
++			return;
++		}
++		Dictionary body;
++		body["sha"] = _str(Dictionary(Dictionary(r.json()).get("object", Dictionary())).get("sha", ""));
++		body["force"] = false; // Only a straight forward move, so nothing can be lost.
++		r = _gh(HTTPClient::METHOD_PATCH, token, vformat("/repos/%s/git/refs/heads/%s", fork, main), body);
++		if (!r.ok()) {
++			_set_result(_problem(r), true);
++			return;
++		}
++		_set_result("Done. \"" + main + "\" now contains the new Godot version.", false);
++	});
++}
++
++void MobdotUpdatePanel::_update_buttons() {
++	const bool idle = current_job == nullptr;
++	update_button->set_disabled(!idle || tag_option->get_item_count() == 0);
++	status_button->set_disabled(!idle || update_branch.is_empty());
++	run_button->set_disabled(update_branch.is_empty());
++	apk_button->set_disabled(apk_url.is_empty());
++	adopt_button->set_disabled(!idle || apk_url.is_empty());
++}
++
++void MobdotUpdatePanel::_notification(int p_what) {
++	if (p_what == NOTIFICATION_READY) {
++		_update_buttons();
++		if (building && !update_branch.is_empty()) {
++			poll_timer->start();
++		}
++	}
++}
++
++MobdotUpdatePanel::MobdotUpdatePanel() {
++	set_name("Update");
++	_load_config();
++
++	Dictionary version = Engine::get_singleton()->get_version_info();
++	version_label = memnew(Label);
++	version_label->set_text("Installed: Godot " + _str(version.get("string", "")));
++	add_child(version_label);
++
++	Label *help = memnew(Label);
++	help->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
++	help->set_text("Pick a newer Godot version. It is merged into a new branch of your fork and built by GitHub, so your mobile changes and the current editor stay untouched. Needs the GitHub token (scopes: repo, workflow).");
++	help->set_modulate(Color(1, 1, 1, 0.7));
++	add_child(help);
++
++	fork_edit = memnew(LineEdit);
++	fork_edit->set_text(fork_repo);
++	fork_edit->set_placeholder("Your fork (owner/repo)");
++	fork_edit->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++	add_child(fork_edit);
++
++	branch_edit = memnew(LineEdit);
++	branch_edit->set_text(main_branch);
++	branch_edit->set_placeholder("Your main branch");
++	branch_edit->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++	add_child(branch_edit);
++
++	HFlowContainer *pick = memnew(HFlowContainer);
++	add_child(pick);
++	Button *find = memnew(Button);
++	find->set_text("Find Versions");
++	find->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++	find->connect(SceneStringName(pressed), callable_mp(this, &MobdotUpdatePanel::_refresh_tags_pressed));
++	pick->add_child(find);
++	tag_option = memnew(OptionButton);
++	tag_option->set_custom_minimum_size(Size2(160, 44) * EDSCALE);
++	pick->add_child(tag_option);
++	prerelease_check = memnew(CheckBox);
++	prerelease_check->set_text("Include rc/beta/dev");
++	prerelease_check->set_pressed(true);
++	prerelease_check->connect(SceneStringName(toggled), callable_mp(this, &MobdotUpdatePanel::_fill_tags).unbind(1));
++	pick->add_child(prerelease_check);
++
++	HFlowContainer *actions = memnew(HFlowContainer);
++	add_child(actions);
++	auto add_button = [&](const String &p_text, void (MobdotUpdatePanel::*p_method)()) {
++		Button *b = memnew(Button);
++		b->set_text(p_text);
++		b->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++		b->connect(SceneStringName(pressed), callable_mp(this, p_method));
++		actions->add_child(b);
++		return b;
++	};
++	update_button = add_button("Update & Build", &MobdotUpdatePanel::_update_pressed);
++	status_button = add_button("Check Build", &MobdotUpdatePanel::_status_pressed);
++	run_button = add_button("Build Page", &MobdotUpdatePanel::_open_run_pressed);
++	apk_button = add_button("Download APK", &MobdotUpdatePanel::_open_apk_pressed);
++	adopt_button = add_button("Make This My Main Version", &MobdotUpdatePanel::_adopt_pressed);
++
++	log_label = memnew(RichTextLabel);
++	log_label->set_v_size_flags(SIZE_EXPAND_FILL);
++	log_label->set_custom_minimum_size(Size2(0, 120) * EDSCALE);
++	log_label->set_scroll_follow(true);
++	log_label->set_selection_enabled(true);
++	add_child(log_label);
++
++	confirm_dialog = memnew(ConfirmationDialog);
++	confirm_dialog->connect(SceneStringName(confirmed), callable_mp(this, &MobdotUpdatePanel::_adopt_confirmed));
++	add_child(confirm_dialog);
++
++	poll_timer = memnew(Timer);
++	poll_timer->set_wait_time(45);
++	poll_timer->set_one_shot(false);
++	poll_timer->connect("timeout", callable_mp(this, &MobdotUpdatePanel::_poll_timeout));
++	add_child(poll_timer);
++}
++
++MobdotUpdatePanel::~MobdotUpdatePanel() {
++	if (current_job) {
++		WorkerThreadPool::get_singleton()->wait_for_task_completion(current_job->task);
++		memdelete(current_job);
++	}
++}

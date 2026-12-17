@@ -1,0 +1,135 @@
+diff --git a/platform/android/java/lib/src/main/java/org/godotengine/godot/Godot.kt b/platform/android/java/lib/src/main/java/org/godotengine/godot/Godot.kt
+index 9938063..67701bc 100644
+--- a/platform/android/java/lib/src/main/java/org/godotengine/godot/Godot.kt
++++ b/platform/android/java/lib/src/main/java/org/godotengine/godot/Godot.kt
+@@ -649,6 +649,28 @@ class Godot private constructor(val context: Context) {
+ 				}
+ 			})
+ 
++			// Fallback for the keyboard height. Some devices and keyboards never dispatch the insets animation
++			// callbacks above (mobile editor: the code editor then never made room for the keyboard), so the real
++			// IME inset is also polled while no animation is running.
++			val imePollHandler = Handler(Looper.getMainLooper())
++			var lastPolledImeHeight = -1
++			imePollHandler.post(object : Runnable {
++				override fun run() {
++					if (!isImeAnimating) {
++						val rootInsets = ViewCompat.getRootWindowInsets(topView)
++						var polledHeight = 0
++						if (rootInsets != null && rootInsets.isVisible(WindowInsetsCompat.Type.ime())) {
++							polledHeight = maxOf(rootInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom - topView.rootView.paddingBottom, 0)
++						}
++						if (polledHeight != lastPolledImeHeight) {
++							lastPolledImeHeight = polledHeight
++							GodotLib.setVirtualKeyboardHeight(polledHeight)
++						}
++					}
++					imePollHandler.postDelayed(this, 120)
++				}
++			})
++
+ 			renderView?.queueOnRenderThread {
+ 				for (plugin in pluginRegistry.allPlugins) {
+ 					// Plugins should be registered early so they are available as soon as the app starts.
+diff --git a/scene/debugger/scene_debugger.cpp b/scene/debugger/scene_debugger.cpp
+index 699838c..5151c25 100644
+--- a/scene/debugger/scene_debugger.cpp
++++ b/scene/debugger/scene_debugger.cpp
+@@ -33,6 +33,7 @@
+ #include "core/config/engine.h"
+ #include "core/debugger/debugger_marshalls.h"
+ #include "core/debugger/engine_debugger.h"
++#include "core/math/expression.h"
+ #include "core/debugger/remote_debugger.h"
+ #include "core/input/input.h"
+ #include "core/input/shortcut.h"
+@@ -220,6 +221,32 @@ Error SceneDebugger::_msg_setup_game_view(const Array &p_args) {
+ 	return OK;
+ }
+ 
++// Runs an expression sent by the editor console, with the current scene as the base object,
++// and sends the result (or the error) back.
++Error SceneDebugger::_msg_console_eval(const Array &p_args) {
++	ERR_FAIL_COND_V(p_args.is_empty(), ERR_INVALID_DATA);
++
++	String result;
++	Expression expression;
++	if (expression.parse(p_args[0]) != OK) {
++		result = "Error: " + expression.get_error_text();
++	} else {
++		SceneTree *tree = SceneTree::get_singleton();
++		Object *base = tree ? tree->get_current_scene() : nullptr;
++		const Variant value = expression.execute(Array(), base, false);
++		if (expression.has_execute_failed()) {
++			result = "Error: " + expression.get_error_text();
++		} else {
++			result = String(value);
++		}
++	}
++
++	Array reply;
++	reply.push_back(result);
++	EngineDebugger::get_singleton()->send_message("scene:console_result", reply);
++	return OK;
++}
++
+ Error SceneDebugger::_msg_request_scene_tree(const Array &p_args) {
+ 	LiveEditor::get_singleton()->_send_tree();
+ 	return OK;
+@@ -713,6 +740,7 @@ void SceneDebugger::_init_message_handlers() {
+ 	message_handlers["setup_game_view"] = _msg_setup_game_view;
+ 	message_handlers["setup_embedded_shortcuts"] = _msg_setup_embedded_shortcuts;
+ 	message_handlers["request_scene_tree"] = _msg_request_scene_tree;
++	message_handlers["console_eval"] = _msg_console_eval;
+ 	message_handlers["save_node"] = _msg_save_node;
+ 	message_handlers["inspect_objects"] = _msg_inspect_objects;
+ 	message_handlers["change_canvas_item_states"] = _msg_change_canvas_item_states;
+diff --git a/scene/debugger/scene_debugger.h b/scene/debugger/scene_debugger.h
+index 29d6a7a..0f99f5f 100644
+--- a/scene/debugger/scene_debugger.h
++++ b/scene/debugger/scene_debugger.h
+@@ -72,6 +72,7 @@ private:
+ 	static Error _msg_setup_game_view(const Array &p_args);
+ 	static Error _msg_setup_embedded_shortcuts(const Array &p_args);
+ 	static Error _msg_request_scene_tree(const Array &p_args);
++	static Error _msg_console_eval(const Array &p_args);
+ 	static Error _msg_save_node(const Array &p_args);
+ 	static Error _msg_inspect_objects(const Array &p_args);
+ 	static Error _msg_change_canvas_item_states(const Array &p_args);
+diff --git a/scene/debugger/view_3d_controller.cpp b/scene/debugger/view_3d_controller.cpp
+index 1c297a4..a6d812f 100644
+--- a/scene/debugger/view_3d_controller.cpp
++++ b/scene/debugger/view_3d_controller.cpp
+@@ -238,6 +238,12 @@ bool View3DController::gui_input(const Ref<InputEvent> &p_event, const Rect2 &p_
+ 			}
+ 		}
+ 
++		// On touchscreens pinching already zooms, so a plain two finger drag is more useful as pan than as orbit.
++		// Orbiting stays available through the navigation gizmo and when a modifier is held.
++		if (two_finger_drag_pans && !freelook && nav_mode == NAV_MODE_ORBIT && !pan_gesture->is_shift_pressed() && !pan_gesture->is_ctrl_pressed() && !pan_gesture->is_alt_pressed() && !pan_gesture->is_meta_pressed()) {
++			nav_mode = NAV_MODE_PAN;
++		}
++
+ 		switch (nav_mode) {
+ 			case NAV_MODE_PAN: {
+ 				cursor_pan(pan_gesture, -pan_gesture->get_delta());
+diff --git a/scene/debugger/view_3d_controller.h b/scene/debugger/view_3d_controller.h
+index d0cf955..44743de 100644
+--- a/scene/debugger/view_3d_controller.h
++++ b/scene/debugger/view_3d_controller.h
+@@ -218,6 +218,7 @@ private:
+ 	int zoom_failed_attempts_count = 0;
+ 
+ 	float translation_sensitivity = 0;
++	bool two_finger_drag_pans = false; // Touchscreens: a two finger drag without modifiers pans instead of orbiting.
+ 	float translation_inertia = 0;
+ 
+ 	float angle_snap_threshold = 0;
+@@ -313,6 +314,7 @@ public:
+ 
+ 	void set_translation_sensitivity(const float p_sensitivity) { translation_sensitivity = p_sensitivity; }
+ 	void set_translation_inertia(const float p_inertia) { translation_inertia = p_inertia; }
++	void set_two_finger_drag_pans(const bool p_enabled) { two_finger_drag_pans = p_enabled; }
+ 
+ 	void set_angle_snap_threshold(const float p_threshold) { angle_snap_threshold = p_threshold; }
+ 

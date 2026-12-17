@@ -1,0 +1,691 @@
+diff --git a/editor/SCsub b/editor/SCsub
+index 8e7bb70..5437758 100644
+--- a/editor/SCsub
++++ b/editor/SCsub
+@@ -82,6 +82,7 @@ if env.editor_build:
+     SConscript("docks/SCsub")
+     SConscript("export/SCsub")
+     SConscript("file_system/SCsub")
++    SConscript("git_client/SCsub")
+     SConscript("gui/SCsub")
+     SConscript("icons/SCsub")
+     SConscript("inspector/SCsub")
+diff --git a/editor/debugger/editor_console.cpp b/editor/debugger/editor_console.cpp
+new file mode 100644
+index 0000000..6d56106
+--- /dev/null
++++ b/editor/debugger/editor_console.cpp
+@@ -0,0 +1,199 @@
++/**************************************************************************/
++/*  editor_console.cpp                                                    */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "editor_console.h"
++
++#include "core/math/expression.h"
++#include "core/object/callable_mp.h"
++#include "editor/debugger/editor_debugger_node.h"
++#include "editor/debugger/script_editor_debugger.h"
++#include "editor/editor_interface.h"
++#include "editor/editor_string_names.h"
++#include "editor/settings/editor_settings.h"
++#include "editor/themes/editor_scale.h"
++#include "scene/gui/box_container.h"
++#include "scene/gui/button.h"
++#include "scene/gui/line_edit.h"
++#include "scene/gui/rich_text_label.h"
++
++EditorConsole *EditorConsole::singleton = nullptr;
++
++String EditorConsole::_evaluate_in_editor(const String &p_text, bool &r_ok) {
++	Expression expression;
++	const Error parse_error = expression.parse(p_text);
++	if (parse_error != OK) {
++		r_ok = false;
++		return expression.get_error_text();
++	}
++	// EditorInterface is the base object: its methods can be called directly, for example `get_edited_scene_root()`.
++	const Variant result = expression.execute(Array(), EditorInterface::get_singleton(), false);
++	if (expression.has_execute_failed()) {
++		r_ok = false;
++		return expression.get_error_text();
++	}
++	r_ok = true;
++	return String(result);
++}
++
++void EditorConsole::_print_line(const String &p_text, const Color &p_color) {
++	output->push_color(p_color);
++	output->add_text(p_text);
++	output->pop();
++	output->add_newline();
++}
++
++void EditorConsole::print_game_result(const String &p_text) {
++	_print_line(p_text, get_theme_color(SNAME("success_color"), EditorStringName(Editor)));
++}
++
++void EditorConsole::_submit(const String &p_text) {
++	const String text = p_text.strip_edges();
++	if (text.is_empty()) {
++		return;
++	}
++	if (history.is_empty() || history[history.size() - 1] != text) {
++		history.push_back(text);
++	}
++	history_index = history.size();
++	input->clear();
++
++	_print_line("> " + text, get_theme_color(SNAME("font_color"), EditorStringName(Editor)).darkened(0.25));
++
++	if (target == TARGET_EDITOR) {
++		bool ok = false;
++		const String result = _evaluate_in_editor(text, ok);
++		_print_line(result, get_theme_color(ok ? SNAME("success_color") : SNAME("error_color"), EditorStringName(Editor)));
++		return;
++	}
++
++	ScriptEditorDebugger *debugger = EditorDebuggerNode::get_singleton()->get_current_debugger();
++	if (!debugger || !debugger->is_session_active()) {
++		_print_line(TTR("No game is running. Start the project first, or switch the target to Editor."), get_theme_color(SNAME("warning_color"), EditorStringName(Editor)));
++		return;
++	}
++	// The answer arrives later through print_game_result().
++	debugger->request_console_eval(text);
++}
++
++void EditorConsole::_run_pressed() {
++	_submit(input->get_text());
++	input->grab_focus();
++}
++
++void EditorConsole::_target_pressed() {
++	target = target == TARGET_EDITOR ? TARGET_GAME : TARGET_EDITOR;
++	target_button->set_text(target == TARGET_EDITOR ? TTR("Editor") : TTR("Game"));
++}
++
++void EditorConsole::_history_step(int p_direction) {
++	if (history.is_empty()) {
++		return;
++	}
++	history_index = CLAMP(history_index + p_direction, 0, history.size() - 1);
++	input->set_text(history[history_index]);
++	input->set_caret_column(input->get_text().length());
++}
++
++void EditorConsole::_clear_pressed() {
++	output->clear();
++}
++
++EditorConsole::EditorConsole() {
++	singleton = this;
++
++	set_name(TTRC("Console"));
++	set_icon_name("Terminal");
++	set_default_slot(EditorDock::DOCK_SLOT_BOTTOM);
++	set_available_layouts(EditorDock::DOCK_LAYOUT_HORIZONTAL | EditorDock::DOCK_LAYOUT_FLOATING);
++
++	VBoxContainer *vbox = memnew(VBoxContainer);
++	add_child(vbox);
++	vbox->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++
++	output = memnew(RichTextLabel);
++	output->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++	output->set_scroll_follow(true);
++	output->set_selection_enabled(true);
++	output->set_context_menu_enabled(true);
++	output->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
++	vbox->add_child(output);
++	_print_line(TTR("Type an expression, for example OS.get_name() or get_edited_scene_root().name"), Color(0.6, 0.6, 0.6));
++
++	HBoxContainer *row = memnew(HBoxContainer);
++	vbox->add_child(row);
++
++	target_button = memnew(Button);
++	target_button->set_text(TTR("Editor"));
++	target_button->set_tooltip_text(TTR("Where commands run: in the editor, or in the running game."));
++	target_button->set_custom_minimum_size(Size2(90, 44) * EDSCALE);
++	target_button->connect(SceneStringName(pressed), callable_mp(this, &EditorConsole::_target_pressed));
++	row->add_child(target_button);
++
++	Button *prev = memnew(Button);
++	prev->set_text("↑");
++	prev->set_focus_mode(Control::FOCUS_NONE);
++	prev->set_custom_minimum_size(Size2(48, 44) * EDSCALE);
++	prev->connect(SceneStringName(pressed), callable_mp(this, &EditorConsole::_history_step).bind(-1));
++	row->add_child(prev);
++
++	Button *next = memnew(Button);
++	next->set_text("↓");
++	next->set_focus_mode(Control::FOCUS_NONE);
++	next->set_custom_minimum_size(Size2(48, 44) * EDSCALE);
++	next->connect(SceneStringName(pressed), callable_mp(this, &EditorConsole::_history_step).bind(1));
++	row->add_child(next);
++
++	input = memnew(LineEdit);
++	input->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++	input->set_placeholder(TTR("Run an expression..."));
++	input->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++	input->connect(SceneStringName(text_submitted), callable_mp(this, &EditorConsole::_submit));
++	row->add_child(input);
++
++	Button *run = memnew(Button);
++	run->set_text(TTR("Run"));
++	run->set_focus_mode(Control::FOCUS_NONE);
++	run->set_custom_minimum_size(Size2(70, 44) * EDSCALE);
++	run->connect(SceneStringName(pressed), callable_mp(this, &EditorConsole::_run_pressed));
++	row->add_child(run);
++
++	Button *clear = memnew(Button);
++	clear->set_text(TTR("Clear"));
++	clear->set_focus_mode(Control::FOCUS_NONE);
++	clear->set_custom_minimum_size(Size2(70, 44) * EDSCALE);
++	clear->connect(SceneStringName(pressed), callable_mp(this, &EditorConsole::_clear_pressed));
++	row->add_child(clear);
++}
++
++EditorConsole::~EditorConsole() {
++	if (singleton == this) {
++		singleton = nullptr;
++	}
++}
+diff --git a/editor/debugger/editor_console.h b/editor/debugger/editor_console.h
+new file mode 100644
+index 0000000..ce7471a
+--- /dev/null
++++ b/editor/debugger/editor_console.h
+@@ -0,0 +1,73 @@
++/**************************************************************************/
++/*  editor_console.h                                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "editor/docks/editor_dock.h"
++
++class Button;
++class LineEdit;
++class RichTextLabel;
++
++// A small console for running expressions, such as `get_edited_scene_root().name` or `OS.get_name()`.
++// The target switch chooses between the editor itself and the running game (through the debugger).
++class EditorConsole : public EditorDock {
++	GDCLASS(EditorConsole, EditorDock);
++
++	static EditorConsole *singleton;
++
++	enum Target {
++		TARGET_EDITOR,
++		TARGET_GAME,
++	};
++
++	Target target = TARGET_EDITOR;
++	RichTextLabel *output = nullptr;
++	LineEdit *input = nullptr;
++	Button *target_button = nullptr;
++	Vector<String> history;
++	int history_index = 0;
++
++	void _submit(const String &p_text);
++	void _run_pressed();
++	void _target_pressed();
++	void _history_step(int p_direction);
++	void _clear_pressed();
++	void _print_line(const String &p_text, const Color &p_color);
++	String _evaluate_in_editor(const String &p_text, bool &r_ok);
++
++public:
++	static EditorConsole *get_singleton() { return singleton; }
++	// Called when the running game answers a command.
++	void print_game_result(const String &p_text);
++
++	EditorConsole();
++	~EditorConsole();
++};
+diff --git a/editor/debugger/script_editor_debugger.cpp b/editor/debugger/script_editor_debugger.cpp
+index 8f0f601..4fbf296 100644
+--- a/editor/debugger/script_editor_debugger.cpp
++++ b/editor/debugger/script_editor_debugger.cpp
+@@ -41,6 +41,7 @@
+ #include "core/string/ustring.h"
+ #include "core/variant/typed_dictionary.h"
+ #include "core/version.h"
++#include "editor/debugger/editor_console.h"
+ #include "editor/debugger/editor_debugger_plugin.h"
+ #include "editor/debugger/editor_expression_evaluator.h"
+ #include "editor/debugger/editor_performance_profiler.h"
+@@ -277,6 +278,18 @@ const SceneDebuggerTree *ScriptEditorDebugger::get_remote_tree() {
+ 	return scene_tree;
+ }
+ 
++void ScriptEditorDebugger::request_console_eval(const String &p_expression) {
++	Array msg = { p_expression };
++	_put_msg("scene:console_eval", msg);
++}
++
++void ScriptEditorDebugger::_msg_scene_console_result(uint64_t p_thread_id, const Array &p_data) {
++	ERR_FAIL_COND(p_data.is_empty());
++	if (EditorConsole *console = EditorConsole::get_singleton()) {
++		console->print_game_result(p_data[0]);
++	}
++}
++
+ void ScriptEditorDebugger::request_remote_evaluate(const String &p_expression, int p_stack_frame) {
+ 	Array msg = { p_expression, p_stack_frame };
+ 	_put_msg("evaluate", msg);
+@@ -1031,6 +1044,7 @@ void ScriptEditorDebugger::_init_parse_message_handlers() {
+ 	parse_message_handlers["scene:inspect_object"] = &ScriptEditorDebugger::_msg_scene_inspect_object;
+ #endif // DISABLE_DEPRECATED
+ 	parse_message_handlers["scene:debug_mute_audio"] = &ScriptEditorDebugger::_msg_scene_debug_mute_audio;
++	parse_message_handlers["scene:console_result"] = &ScriptEditorDebugger::_msg_scene_console_result;
+ 	parse_message_handlers["servers:memory_usage"] = &ScriptEditorDebugger::_msg_servers_memory_usage;
+ 	parse_message_handlers["servers:drawn"] = &ScriptEditorDebugger::_msg_servers_drawn;
+ 	parse_message_handlers["stack_dump"] = &ScriptEditorDebugger::_msg_stack_dump;
+diff --git a/editor/debugger/script_editor_debugger.h b/editor/debugger/script_editor_debugger.h
+index 5cd9157..c3cd503 100644
+--- a/editor/debugger/script_editor_debugger.h
++++ b/editor/debugger/script_editor_debugger.h
+@@ -217,6 +217,7 @@ private:
+ 	void _msg_scene_inspect_object(uint64_t p_thread_id, const Array &p_data);
+ #endif // DISABLE_DEPRECATED
+ 	void _msg_scene_debug_mute_audio(uint64_t p_thread_id, const Array &p_data);
++	void _msg_scene_console_result(uint64_t p_thread_id, const Array &p_data);
+ 	void _msg_servers_memory_usage(uint64_t p_thread_id, const Array &p_data);
+ 	void _msg_servers_drawn(uint64_t p_thread_id, const Array &p_data);
+ 	void _msg_stack_dump(uint64_t p_thread_id, const Array &p_data);
+@@ -317,6 +318,7 @@ public:
+ 	void request_remote_tree();
+ 	const SceneDebuggerTree *get_remote_tree();
+ 
++	void request_console_eval(const String &p_expression);
+ 	void request_remote_evaluate(const String &p_expression, int p_stack_frame);
+ 
+ 	void start(Ref<RemoteDebuggerPeer> p_peer);
+diff --git a/editor/editor_node.cpp b/editor/editor_node.cpp
+index 2fb7e6c..7e066c7 100644
+--- a/editor/editor_node.cpp
++++ b/editor/editor_node.cpp
+@@ -55,6 +55,7 @@
+ #include "editor/audio/audio_stream_preview.h"
+ #include "editor/audio/editor_audio_buses.h"
+ #include "editor/debugger/debugger_editor_plugin.h"
++#include "editor/debugger/editor_console.h"
+ #include "editor/debugger/editor_debugger_node.h"
+ #include "editor/debugger/script_editor_debugger.h"
+ #include "editor/doc/editor_help.h"
+@@ -148,6 +149,8 @@
+ #include "editor/settings/project_settings_editor.h"
+ #include "editor/shader/editor_native_shader_source_visualizer.h"
+ #include "editor/shader/shader_editor_plugin.h"
++#include "editor/git_client/git_client_dock.h"
++#include "editor/shader/texture_graph_editor.h"
+ #include "editor/shader/shader_text_editor.h"
+ #include "editor/themes/editor_color_map.h"
+ #include "editor/themes/editor_scale.h"
+@@ -159,6 +162,7 @@
+ #include "scene/2d/node_2d.h"
+ #include "scene/3d/bone_attachment_3d.h"
+ #include "scene/animation/animation_tree.h"
++#include "scene/gui/button.h"
+ #include "scene/gui/color_picker.h"
+ #include "scene/gui/control.h"
+ #include "scene/gui/dialogs.h"
+@@ -804,6 +808,11 @@ void EditorNode::_update_theme(bool p_skip_creation) {
+ 
+ 		if (main_menu_button != nullptr) {
+ 			main_menu_button->set_button_icon(theme->get_icon(SNAME("TripleBar"), EditorStringName(EditorIcons)));
++			if (quick_undo_button) {
++				quick_undo_button->set_button_icon(theme->get_icon(SNAME("UndoRedo"), EditorStringName(EditorIcons)));
++				quick_redo_button->set_button_icon(theme->get_icon(SNAME("Redo"), EditorStringName(EditorIcons)));
++				quick_save_button->set_button_icon(theme->get_icon(SNAME("Save"), EditorStringName(EditorIcons)));
++			}
+ 		}
+ 
+ 		editor_main_screen->add_theme_style_override(SceneStringName(panel), theme->get_stylebox(SNAME("Content"), EditorStringName(EditorStyles)));
+@@ -990,11 +999,28 @@ void EditorNode::_notification(int p_what) {
+ 			}
+ 
+ #ifdef ANDROID_ENABLED
+-			if (portrait_mode) {
++			{
+ 				const int vk_height = DisplayServer::get_singleton()->virtual_keyboard_get_height();
+ 				if (vk_height != last_vk_height) {
+ 					last_vk_height = vk_height;
++					// The whole editor shrinks to the space above the keyboard, in portrait and landscape.
+ 					vk_spacer->set_custom_minimum_size(Size2(0, vk_height));
++
++					if (!portrait_mode) {
++						// In landscape the keyboard covers more than half of the screen. Hide the title bar and the
++						// bottom panel while it is open, so the code or the property being edited gets the room.
++						const bool keyboard_open = vk_height > 0;
++						if (keyboard_open) {
++							hid_bottom_panel = bottom_panel->is_visible();
++							title_bar->hide();
++							bottom_panel->hide();
++						} else {
++							title_bar->show();
++							if (hid_bottom_panel) {
++								bottom_panel->show();
++							}
++						}
++					}
+ 				}
+ 			}
+ #endif
+@@ -1136,6 +1162,12 @@ void EditorNode::_notification(int p_what) {
+ 			callable_mp(gdextension_manager, &GDExtensionManager::reload_extensions).call_deferred();
+ 		} break;
+ 
++		case NOTIFICATION_APPLICATION_PAUSED: {
++			if (EDITOR_GET("interface/editor/behavior/autosave_when_app_pauses")) {
++				_silent_save_everything();
++			}
++		} break;
++
+ 		case NOTIFICATION_APPLICATION_FOCUS_OUT: {
+ 			// Save on focus loss before applying the FPS limit to avoid slowing down the saving process.
+ 			if (EDITOR_GET("interface/editor/behavior/save_on_focus_loss")) {
+@@ -1157,6 +1189,7 @@ void EditorNode::_notification(int p_what) {
+ 		} break;
+ 
+ 		case EditorSettings::NOTIFICATION_EDITOR_SETTINGS_CHANGED: {
++			_update_autosave_timer();
+ 			if (EditorSettings::get_singleton()->check_changed_settings_in_group("filesystem/file_dialog")) {
+ 				FileDialog::set_default_show_hidden_files(EDITOR_GET("filesystem/file_dialog/show_hidden_files"));
+ 				FileDialog::set_default_display_mode(EDITOR_GET("filesystem/file_dialog/display_mode"));
+@@ -2505,6 +2538,52 @@ int EditorNode::_save_external_resources(bool p_also_save_external_data) {
+ 	return saved;
+ }
+ 
++void EditorNode::_silent_save_everything() {
++	// Saves every open scene that already has a file, plus all open scripts. Scenes that were never saved are
++	// skipped so that no dialog can pop up while the user is doing something else. Used by the autosave timer
++	// and when the app goes to the background (Android can close background apps without warning).
++	if (EditorFileSystem::get_singleton() && EditorFileSystem::get_singleton()->is_scanning()) {
++		return;
++	}
++	for (int i = 0; i < editor_data.get_edited_scene_count(); i++) {
++		if (!is_scene_unsaved(i)) {
++			continue;
++		}
++		const Node *scene = editor_data.get_edited_scene_root(i);
++		if (!scene) {
++			continue;
++		}
++		const String scene_path = scene->get_scene_file_path();
++		if (scene_path.is_empty() || !FileAccess::exists(scene_path)) {
++			continue;
++		}
++		_save_scene(scene_path, i);
++	}
++	if (ScriptEditor::get_singleton()) {
++		ScriptEditor::get_singleton()->save_all_scripts();
++	}
++	save_editor_layout_delayed();
++}
++
++void EditorNode::_update_autosave_timer() {
++	if (!autosave_timer) {
++		return;
++	}
++	const int minutes = EDITOR_GET("interface/editor/behavior/autosave_minutes");
++	if (minutes <= 0) {
++		autosave_timer->set_autostart(false);
++		autosave_timer->stop();
++		return;
++	}
++	autosave_timer->set_wait_time(minutes * 60.0);
++	if (autosave_timer->is_inside_tree()) {
++		autosave_timer->start();
++	} else {
++		// The editor is still being built: the timer starts by itself once it enters the tree.
++		autosave_timer->set_autostart(true);
++	}
++}
++
+ void EditorNode::_save_scene_silently() {
+ 	// Save scene without displaying progress dialog. Used to work around
+ 	// errors about parent node being busy setting up children
+@@ -5689,6 +5768,31 @@ void EditorNode::_quick_opened(const String &p_file_path) {
+ 	load_scene_or_resource(p_file_path);
+ }
+ 
++void EditorNode::_toggle_2d_3d() {
++	ERR_FAIL_NULL(editor_main_screen);
++	Control *editor_2d = CanvasItemEditor::get_singleton();
++	Control *editor_3d = Node3DEditor::get_singleton();
++	if (!editor_2d || !editor_3d || editor_2d->get_parent() != editor_3d->get_parent()) {
++		return;
++	}
++	const int idx_2d = editor_main_screen->get_tab_idx_from_control(editor_2d);
++	const int idx_3d = editor_main_screen->get_tab_idx_from_control(editor_3d);
++	if (idx_2d < 0 || idx_3d < 0) {
++		return;
++	}
++	editor_main_screen->set_current_tab(editor_main_screen->get_current_tab() == idx_2d ? idx_3d : idx_2d);
++}
++
++void EditorNode::_update_toggle_2d_3d_button(int p_tab) {
++	if (!toggle_2d_3d_button || !editor_main_screen) {
++		return;
++	}
++	Control *editor_3d = Node3DEditor::get_singleton();
++	const bool in_3d = editor_3d && editor_main_screen->get_tab_idx_from_control(editor_3d) == editor_main_screen->get_current_tab();
++	// The button shows the editor it will switch to.
++	toggle_2d_3d_button->set_text(in_3d ? "2D" : "3D");
++}
++
+ void EditorNode::_project_run_started() {
+ 	if (bool(EDITOR_GET("run/output/always_clear_output_on_play"))) {
+ 		log->clear();
+@@ -8541,6 +8645,13 @@ void EditorNode::_touch_actions_panel_mode_changed() {
+ void EditorNode::_screen_orientation_changed(int p_new_orientation) {
+ 	portrait_mode = p_new_orientation == DisplayServerEnums::SENSOR_ORIENTATION_PORTRAIT;
+ 	vk_spacer->set_custom_minimum_size(Size2()); // Reset size.
++	// Show what was hidden for the keyboard, and let the next process step apply the new layout.
++	title_bar->show();
++	if (hid_bottom_panel) {
++		bottom_panel->show();
++		hid_bottom_panel = false;
++	}
++	last_vk_height = -1;
+ }
+ #endif
+ 
+@@ -8916,6 +9027,14 @@ EditorNode::EditorNode() {
+ #ifdef ANDROID_ENABLED
+ 	base_vbox = memnew(VBoxContainer);
+ 	base_vbox->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT, Control::PRESET_MODE_MINSIZE, theme->get_constant(SNAME("window_border_margin"), EditorStringName(Editor)));
++	{
++		// Rounded screen corners and gesture bars can hide the edges of the window on phones.
++		// Keep the editor away from the left, right and bottom edges by a configurable margin.
++		const float edge_margin = (int)EDITOR_GET("interface/touchscreen/screen_edge_margin") * EDSCALE;
++		base_vbox->set_offset(SIDE_LEFT, base_vbox->get_offset(SIDE_LEFT) + edge_margin);
++		base_vbox->set_offset(SIDE_RIGHT, base_vbox->get_offset(SIDE_RIGHT) - edge_margin);
++		base_vbox->set_offset(SIDE_BOTTOM, base_vbox->get_offset(SIDE_BOTTOM) - edge_margin);
++	}
+ 
+ 	title_bar = memnew(EditorTitleBar);
+ 	base_vbox->add_child(title_bar);
+@@ -9383,6 +9502,53 @@ EditorNode::EditorNode() {
+ 
+ 	right_menu_hb->add_child(renderer);
+ 
++	// Dedicated button to flip between the 2D and 3D editors with one tap.
++	toggle_2d_3d_button = memnew(Button);
++	toggle_2d_3d_button->set_flat(true);
++	toggle_2d_3d_button->set_focus_mode(Control::FOCUS_ACCESSIBILITY);
++	toggle_2d_3d_button->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
++	toggle_2d_3d_button->set_custom_minimum_size(Size2(56, 0) * EDSCALE);
++	toggle_2d_3d_button->set_tooltip_text(TTR("Switch between the 2D and 3D editors."));
++	toggle_2d_3d_button->set_accessibility_name(TTRC("Switch between 2D and 3D"));
++	toggle_2d_3d_button->connect(SceneStringName(pressed), callable_mp(this, &EditorNode::_toggle_2d_3d));
++	right_menu_hb->add_child(toggle_2d_3d_button);
++	right_menu_hb->move_child(toggle_2d_3d_button, 0);
++	editor_main_screen->connect("tab_changed", callable_mp(this, &EditorNode::_update_toggle_2d_3d_button));
++	_update_toggle_2d_3d_button();
++
++	// Undo, redo and save are always one tap away. On a phone the Scene menu is slow to reach.
++	if (EDITOR_GET("interface/touchscreen/show_quick_buttons")) {
++		struct QuickButton {
++			Button **button;
++			int option;
++			const char *tooltip;
++		};
++		const QuickButton quick_buttons[] = {
++			{ &quick_undo_button, SCENE_UNDO, "Undo" },
++			{ &quick_redo_button, SCENE_REDO, "Redo" },
++			{ &quick_save_button, SCENE_SAVE_SCENE, "Save the current scene." },
++		};
++		int quick_index = 0;
++		for (const QuickButton &qb : quick_buttons) {
++			Button *b = memnew(Button);
++			b->set_flat(true);
++			b->set_focus_mode(Control::FOCUS_NONE);
++			b->set_tooltip_text(TTR(qb.tooltip));
++			b->set_custom_minimum_size(Size2(44, 0) * EDSCALE);
++			b->connect(SceneStringName(pressed), callable_mp(this, &EditorNode::_menu_option).bind(qb.option));
++			right_menu_hb->add_child(b);
++			right_menu_hb->move_child(b, quick_index++);
++			*qb.button = b;
++		}
++	}
++
++	// Autosave: saves open scenes and scripts every few minutes, so a crash or a closed background app loses little.
++	autosave_timer = memnew(Timer);
++	autosave_timer->set_one_shot(false);
++	autosave_timer->connect("timeout", callable_mp(this, &EditorNode::_silent_save_everything));
++	add_child(autosave_timer);
++	_update_autosave_timer();
++
+ 	if (can_expand) {
+ 		// Add spacer to avoid other controls under the window minimize/maximize/close buttons (right side).
+ 		right_menu_spacer = memnew(Control);
+@@ -9482,6 +9648,11 @@ EditorNode::EditorNode() {
+ 	log = memnew(EditorLog);
+ 	editor_dock_manager->add_dock(log);
+ 
++	// Console for running expressions in the editor or in the running game.
++	editor_dock_manager->add_dock(memnew(EditorConsole));
++	editor_dock_manager->add_dock(memnew(TextureGraphEditor));
++	editor_dock_manager->add_dock(memnew(GitClientDock));
++
+ 	center_split->connect(SceneStringName(resized), callable_mp(this, &EditorNode::_vp_resized));
+ 
+ 	native_shader_source_visualizer = memnew(EditorNativeShaderSourceVisualizer);
+@@ -9905,7 +10076,15 @@ EditorNode::EditorNode() {
+ 		if (AssetLibraryEditorPlugin::get_library()) {
+ 			asset_lib_key = AssetLibraryEditorPlugin::get_library()->get_effective_layout_key();
+ 		}
++#ifdef ANDROID_ENABLED
++		// The shader editor is a main screen tab on Android, see ShaderEditorPlugin.
++		const String shader_main_key = ShaderEditorPlugin::get_singleton()->get_shader_dock()->get_effective_layout_key();
++		const String texture_graph_key = TextureGraphEditor::get_singleton()->get_effective_layout_key();
++		const String git_key = GitClientDock::get_singleton()->get_effective_layout_key();
++		default_layout->set_value(docks_section, DockTabContainer::get_config_key(EditorDock::DOCK_SLOT_MAIN_SCREEN), vformat("%s,%s,%s,%s,%s,%s,%s,%s", _2d_key, _3d_key, script_key, shader_main_key, texture_graph_key, git_key, game_key, asset_lib_key));
++#else
+ 		default_layout->set_value(docks_section, DockTabContainer::get_config_key(EditorDock::DOCK_SLOT_MAIN_SCREEN), vformat("%s,%s,%s,%s,%s", _2d_key, _3d_key, script_key, game_key, asset_lib_key));
++#endif
+ 	}
+ 
+ 	int hsplits[] = { 0, dock_hsize, -dock_hsize, 0 };
+diff --git a/editor/editor_node.h b/editor/editor_node.h
+index b3e2c06..f953144 100644
+--- a/editor/editor_node.h
++++ b/editor/editor_node.h
+@@ -47,6 +47,7 @@ class AndroidSDKManager;
+ #endif
+ class AcceptDialog;
+ class BoxContainer;
++class Button;
+ class ColorPicker;
+ class ConfirmationDialog;
+ class Control;
+@@ -305,6 +306,7 @@ private:
+ 	void _touch_actions_panel_mode_changed();
+ 
+ 	Control *vk_spacer = nullptr;
++	bool hid_bottom_panel = false; // Landscape: the bottom panel was visible when the keyboard opened.
+ 	int last_vk_height = -1;
+ 	void _screen_orientation_changed(int p_new_orientation);
+ #endif
+@@ -343,6 +345,15 @@ private:
+ 	EditorTitleBar *title_bar = nullptr;
+ 	EditorRunBar *project_run_bar = nullptr;
+ 	HBoxContainer *right_menu_hb = nullptr;
++	Button *toggle_2d_3d_button = nullptr;
++	Timer *autosave_timer = nullptr;
++	Button *quick_undo_button = nullptr;
++	Button *quick_redo_button = nullptr;
++	Button *quick_save_button = nullptr;
++	void _silent_save_everything();
++	void _update_autosave_timer();
++	void _toggle_2d_3d();
++	void _update_toggle_2d_3d_button(int p_tab = 0);
+ 
+ 	// Spacers to center 2D / 3D / Script buttons.
+ 	HBoxContainer *left_spacer = nullptr;
+diff --git a/editor/git_client/SCsub b/editor/git_client/SCsub
+new file mode 100644
+index 0000000..b3cff5b
+--- /dev/null
++++ b/editor/git_client/SCsub
+@@ -0,0 +1,6 @@
++#!/usr/bin/env python
++from misc.utility.scons_hints import *
++
++Import("env")
++
++env.add_source_files(env.editor_sources, "*.cpp")

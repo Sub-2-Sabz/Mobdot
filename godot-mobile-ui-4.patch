@@ -1,0 +1,1965 @@
+diff --git a/editor/git_client/mobdot_updater.h b/editor/git_client/mobdot_updater.h
+new file mode 100644
+index 0000000..09002fd
+--- /dev/null
++++ b/editor/git_client/mobdot_updater.h
+@@ -0,0 +1,128 @@
++/**************************************************************************/
++/*  mobdot_updater.h                                                          */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "core/os/mutex.h"
++#include "scene/gui/box_container.h"
++
++#include <functional>
++
++class Button;
++class CheckBox;
++class ConfirmationDialog;
++class Label;
++class LineEdit;
++class OptionButton;
++class RichTextLabel;
++class Timer;
++
++// Updates the Mobdot fork to a newer Godot release without losing its modifications.
++//
++// The fork keeps Godot's source untouched and applies godot-mobile-ui.patch while building, so an update is
++// a plain merge of an upstream Godot tag into a new "update-<tag>" branch of the fork. GitHub Actions then
++// builds that branch and publishes the APK as a release. The old branch is never touched until the user
++// chooses "Make this my main version" after trying the new build.
++// Only needs a GitHub token (scopes: repo and workflow), the same one the Git client uses.
++class MobdotUpdatePanel : public VBoxContainer {
++	GDCLASS(MobdotUpdatePanel, VBoxContainer);
++
++	struct UpstreamTag {
++		String name;
++		String sha;
++		String type; // "commit" or "tag" (annotated).
++		int64_t order = 0;
++	};
++
++	struct Job {
++		MobdotUpdatePanel *owner = nullptr;
++		std::function<void()> work;
++		std::function<void()> done;
++		int64_t task = -1;
++	};
++
++	static const char *UPSTREAM_REPO;
++
++	Vector<UpstreamTag> tags;
++	String fork_repo = "Sub-2-Sabz/Mobdot";
++	String main_branch = "master";
++	String update_branch;
++	String run_url;
++	String apk_url;
++	String update_head_sha;
++	bool building = false;
++
++	Job *current_job = nullptr;
++	Mutex result_mutex;
++	String result_text; // Written by the worker thread, shown when the job ends.
++	bool result_error = false;
++
++	Label *version_label = nullptr;
++	LineEdit *fork_edit = nullptr;
++	LineEdit *branch_edit = nullptr;
++	OptionButton *tag_option = nullptr;
++	CheckBox *prerelease_check = nullptr;
++	Button *update_button = nullptr;
++	Button *status_button = nullptr;
++	Button *run_button = nullptr;
++	Button *apk_button = nullptr;
++	Button *adopt_button = nullptr;
++	RichTextLabel *log_label = nullptr;
++	ConfirmationDialog *confirm_dialog = nullptr;
++	Timer *poll_timer = nullptr;
++
++	static void _job_thread(void *p_userdata);
++	void _job_finished();
++	void _run(const String &p_title, std::function<void()> p_work, std::function<void()> p_done = nullptr);
++	void _set_result(const String &p_text, bool p_error);
++	void _log(const String &p_text, bool p_error = false);
++
++	String _token() const;
++	void _load_config();
++	void _save_config() const;
++
++	void _refresh_tags_pressed();
++	void _fill_tags();
++	void _update_pressed();
++	void _status_pressed();
++	void _poll_timeout();
++	void _open_run_pressed();
++	void _open_apk_pressed();
++	void _adopt_pressed();
++	void _adopt_confirmed();
++	void _update_buttons();
++
++protected:
++	void _notification(int p_what);
++
++public:
++	MobdotUpdatePanel();
++	~MobdotUpdatePanel();
++};
+diff --git a/editor/gui/code_editor.cpp b/editor/gui/code_editor.cpp
+index 2445d3d..f1b5caa 100644
+--- a/editor/gui/code_editor.cpp
++++ b/editor/gui/code_editor.cpp
+@@ -30,6 +30,8 @@
+ 
+ #include "code_editor.h"
+ 
++#include "editor/gui/code_editor_extra_keys.h"
++
+ #include "core/input/input.h"
+ #include "core/object/callable_mp.h"
+ #include "core/object/class_db.h"
+@@ -954,14 +956,21 @@ void CodeTextEditor::_text_editor_gui_input(const Ref<InputEvent> &p_event) {
+ 		}
+ 	}
+ 
+-#ifndef ANDROID_ENABLED
+ 	Ref<InputEventMagnifyGesture> magnify_gesture = p_event;
+ 	if (magnify_gesture.is_valid()) {
++#ifdef ANDROID_ENABLED
++		// Pinch to zoom the code. Can be turned off in the editor settings.
++		if (EDITOR_GET("interface/touchscreen/pinch_zoom_code")) {
++			_zoom_to(zoom_factor * std::pow(magnify_gesture->get_factor(), 0.25f));
++			accept_event();
++			return;
++		}
++#else
+ 		_zoom_to(zoom_factor * std::pow(magnify_gesture->get_factor(), 0.25f));
+ 		accept_event();
+ 		return;
+-	}
+ #endif
++	}
+ 
+ 	Ref<InputEventKey> k = p_event;
+ 
+@@ -1978,6 +1987,12 @@ CodeTextEditor::CodeTextEditor() {
+ 	text_editor->set_auto_indent_enabled(true);
+ 	text_editor->set_deselect_on_focus_loss_enabled(false);
+ 
++	if (EDITOR_GET("interface/touchscreen/show_code_extra_keys")) {
++		// Symbols, cursor keys and clipboard buttons that are awkward on a phone keyboard.
++		CodeEditorExtraKeys *extra_keys = memnew(CodeEditorExtraKeys(text_editor));
++		add_child(extra_keys);
++	}
++
+ 	status_bar = memnew(HBoxContainer);
+ 	add_child(status_bar);
+ 	status_bar->set_h_size_flags(SIZE_EXPAND_FILL);
+diff --git a/editor/gui/code_editor_extra_keys.cpp b/editor/gui/code_editor_extra_keys.cpp
+new file mode 100644
+index 0000000..6905928
+--- /dev/null
++++ b/editor/gui/code_editor_extra_keys.cpp
+@@ -0,0 +1,507 @@
++/**************************************************************************/
++/*  code_editor_extra_keys.cpp                                              */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "code_editor_extra_keys.h"
++
++#include "core/input/input_event.h"
++#include "core/object/callable_mp.h"
++#include "editor/themes/editor_scale.h"
++#include "scene/gui/box_container.h"
++#include "scene/gui/button.h"
++#include "scene/gui/code_edit.h"
++#include "scene/gui/scroll_container.h"
++
++static bool _is_word_char(char32_t p_char) {
++	return (p_char >= 'a' && p_char <= 'z') || (p_char >= 'A' && p_char <= 'Z') || (p_char >= '0' && p_char <= '9') || p_char == '_' || p_char > 127;
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Cursor pad.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void CodeEditorCursorPad::gui_input(const Ref<InputEvent> &p_event) {
++	Button::gui_input(p_event);
++	ERR_FAIL_NULL(text_editor);
++
++	Ref<InputEventMouseButton> mb = p_event;
++	if (mb.is_valid() && mb->get_button_index() == MouseButton::LEFT && mb->is_pressed()) {
++		accumulated = Vector2();
++		preferred_column = text_editor->get_caret_column();
++		return;
++	}
++
++	Ref<InputEventMouseMotion> mm = p_event;
++	if (mm.is_valid() && (mm->get_button_mask().has_flag(MouseButtonMask::LEFT))) {
++		accumulated += mm->get_relative();
++		const float step_x = 12 * EDSCALE;
++		const float step_y = 18 * EDSCALE;
++
++		int line = text_editor->get_caret_line();
++		int column = text_editor->get_caret_column();
++		bool moved = false;
++
++		while (Math::abs(accumulated.x) >= step_x) {
++			const int dir = accumulated.x > 0 ? 1 : -1;
++			accumulated.x -= dir * step_x;
++			if (dir < 0) {
++				if (column > 0) {
++					column--;
++				} else if (line > 0) {
++					line--;
++					column = text_editor->get_line(line).length();
++				}
++			} else {
++				if (column < text_editor->get_line(line).length()) {
++					column++;
++				} else if (line < text_editor->get_line_count() - 1) {
++					line++;
++					column = 0;
++				}
++			}
++			preferred_column = column;
++			moved = true;
++		}
++		while (Math::abs(accumulated.y) >= step_y) {
++			const int dir = accumulated.y > 0 ? 1 : -1;
++			accumulated.y -= dir * step_y;
++			line = CLAMP(line + dir, 0, text_editor->get_line_count() - 1);
++			column = MIN(preferred_column, text_editor->get_line(line).length());
++			moved = true;
++		}
++
++		if (moved && move_callback.is_valid()) {
++			move_callback.call(line, column);
++		}
++	}
++}
++
++CodeEditorCursorPad::CodeEditorCursorPad(CodeEdit *p_text_editor) {
++	text_editor = p_text_editor;
++	set_text("Drag");
++	set_focus_mode(Control::FOCUS_NONE);
++	set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
++	set_custom_minimum_size(Size2(64, 44) * EDSCALE);
++	set_tooltip_text("Drag to move the cursor.");
++}
++
++// ---------------------------------------------------------------------------------------------------------------------
++// Extra keys.
++// ---------------------------------------------------------------------------------------------------------------------
++
++void CodeEditorExtraKeys::_build_pages() {
++	auto act = [](const String &p_label, Action p_action) {
++		KeyDef k;
++		k.label = p_label;
++		k.action = p_action;
++		return k;
++	};
++	auto txt = [](const String &p_label, const String &p_text, int p_back = 0) {
++		KeyDef k;
++		k.label = p_label;
++		k.text = p_text;
++		k.caret_back = p_back;
++		return k;
++	};
++
++	Page symbols;
++	symbols.name = "Sym";
++	symbols.keys.push_back(act("Tab", ACTION_TAB));
++	symbols.keys.push_back(txt("()", "()", 1));
++	symbols.keys.push_back(txt("[]", "[]", 1));
++	symbols.keys.push_back(txt("{}", "{}", 1));
++	symbols.keys.push_back(txt("\"\"", "\"\"", 1));
++	for (const String &s : String("' : = . , _ # / + - * < > ! & | $ @ % ; ~ ^ \\ ?").split(" ")) {
++		symbols.keys.push_back(txt(s, s));
++	}
++	pages.push_back(symbols);
++
++	Page edit;
++	edit.name = "Edit";
++	edit.keys.push_back(act("Undo", ACTION_UNDO));
++	edit.keys.push_back(act("Redo", ACTION_REDO));
++	edit.keys.push_back(act("Copy", ACTION_COPY));
++	edit.keys.push_back(act("Cut", ACTION_CUT));
++	edit.keys.push_back(act("Paste", ACTION_PASTE));
++	edit.keys.push_back(act("Word", ACTION_SELECT_WORD));
++	edit.keys.push_back(act("Line", ACTION_SELECT_LINE));
++	edit.keys.push_back(act("All", ACTION_SELECT_ALL));
++	edit.keys.push_back(act("Bksp", ACTION_BACKSPACE));
++	edit.keys.push_back(act("Del", ACTION_DELETE));
++	edit.keys.push_back(act("Indent", ACTION_INDENT));
++	edit.keys.push_back(act("Outdent", ACTION_OUTDENT));
++	edit.keys.push_back(act("Comment", ACTION_COMMENT));
++	edit.keys.push_back(act("Dup", ACTION_DUPLICATE_LINE));
++	edit.keys.push_back(act("Del line", ACTION_DELETE_LINE));
++	edit.keys.push_back(act("Up line", ACTION_MOVE_LINE_UP));
++	edit.keys.push_back(act("Dn line", ACTION_MOVE_LINE_DOWN));
++	edit.keys.push_back(act("Auto", ACTION_COMPLETE));
++	edit.keys.push_back(act("Done", ACTION_DONE));
++	pages.push_back(edit);
++
++	Page nav;
++	nav.name = "Nav";
++	nav.keys.push_back(act("←", ACTION_LEFT));
++	nav.keys.push_back(act("→", ACTION_RIGHT));
++	nav.keys.push_back(act("↑", ACTION_UP));
++	nav.keys.push_back(act("↓", ACTION_DOWN));
++	nav.keys.push_back(act("Start", ACTION_LINE_START));
++	nav.keys.push_back(act("End", ACTION_LINE_END));
++	nav.keys.push_back(act("< Word", ACTION_WORD_LEFT));
++	nav.keys.push_back(act("Word >", ACTION_WORD_RIGHT));
++	nav.keys.push_back(act("Top", ACTION_DOC_START));
++	nav.keys.push_back(act("Bottom", ACTION_DOC_END));
++	pages.push_back(nav);
++}
++
++void CodeEditorExtraKeys::_add_key(const KeyDef &p_key) {
++	Button *b = memnew(Button);
++	b->set_text(p_key.label);
++	b->set_focus_mode(Control::FOCUS_NONE);
++	b->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
++	b->set_custom_minimum_size(Size2(p_key.label.length() > 2 ? 64 : 44, 44) * EDSCALE);
++	b->connect(SceneStringName(pressed), callable_mp(this, &CodeEditorExtraKeys::_key_pressed).bind((int)p_key.action, p_key.text, p_key.caret_back));
++	row->add_child(b);
++}
++
++void CodeEditorExtraKeys::_show_page(int p_page) {
++	current_page = CLAMP(p_page, 0, pages.size() - 1);
++	while (row->get_child_count() > 0) {
++		Node *child = row->get_child(0);
++		row->remove_child(child);
++		memdelete(child);
++	}
++	for (const KeyDef &key : pages[current_page].keys) {
++		_add_key(key);
++	}
++	page_button->set_text(pages[current_page].name + " ▸");
++	scroll->set_h_scroll(0);
++}
++
++void CodeEditorExtraKeys::_page_pressed() {
++	_show_page((current_page + 1) % pages.size());
++}
++
++void CodeEditorExtraKeys::_select_toggled(bool p_pressed) {
++	has_anchor = false;
++	if (p_pressed && text_editor) {
++		has_anchor = true;
++		if (text_editor->has_selection()) {
++			anchor_line = text_editor->get_selection_origin_line();
++			anchor_column = text_editor->get_selection_origin_column();
++		} else {
++			anchor_line = text_editor->get_caret_line();
++			anchor_column = text_editor->get_caret_column();
++		}
++	}
++}
++
++void CodeEditorExtraKeys::_move_to(int p_line, int p_column) {
++	ERR_FAIL_NULL(text_editor);
++	p_line = CLAMP(p_line, 0, text_editor->get_line_count() - 1);
++	p_column = CLAMP(p_column, 0, text_editor->get_line(p_line).length());
++	if (select_button->is_pressed() && has_anchor) {
++		text_editor->select(anchor_line, anchor_column, p_line, p_column);
++	} else {
++		text_editor->deselect();
++		text_editor->set_caret_line(p_line, false);
++		text_editor->set_caret_column(p_column, false);
++	}
++	text_editor->adjust_viewport_to_caret();
++}
++
++void CodeEditorExtraKeys::_word_move(bool p_right) {
++	int line = text_editor->get_caret_line();
++	int column = text_editor->get_caret_column();
++	const String text = text_editor->get_line(line);
++	if (p_right) {
++		if (column >= text.length()) {
++			if (line < text_editor->get_line_count() - 1) {
++				_move_to(line + 1, 0);
++			}
++			return;
++		}
++		while (column < text.length() && !_is_word_char(text[column])) {
++			column++;
++		}
++		while (column < text.length() && _is_word_char(text[column])) {
++			column++;
++		}
++	} else {
++		if (column == 0) {
++			if (line > 0) {
++				_move_to(line - 1, text_editor->get_line(line - 1).length());
++			}
++			return;
++		}
++		while (column > 0 && !_is_word_char(text[column - 1])) {
++			column--;
++		}
++		while (column > 0 && _is_word_char(text[column - 1])) {
++			column--;
++		}
++	}
++	_move_to(line, column);
++}
++
++void CodeEditorExtraKeys::_toggle_comment() {
++	int from = text_editor->get_caret_line();
++	int to = from;
++	if (text_editor->has_selection()) {
++		from = text_editor->get_selection_from_line();
++		to = text_editor->get_selection_to_line();
++		if (text_editor->get_selection_to_column() == 0 && to > from) {
++			to--;
++		}
++	}
++
++	bool all_commented = true;
++	bool any_code = false;
++	int min_indent = INT_MAX;
++	for (int l = from; l <= to; l++) {
++		const String s = text_editor->get_line(l);
++		const String t = s.strip_edges(true, false);
++		if (t.is_empty()) {
++			continue;
++		}
++		any_code = true;
++		if (!t.begins_with("#")) {
++			all_commented = false;
++		}
++		min_indent = MIN(min_indent, s.length() - t.length());
++	}
++	if (!any_code) {
++		return;
++	}
++
++	text_editor->begin_complex_operation();
++	for (int l = from; l <= to; l++) {
++		const String s = text_editor->get_line(l);
++		const String t = s.strip_edges(true, false);
++		if (t.is_empty()) {
++			continue;
++		}
++		if (all_commented) {
++			const int indent = s.length() - t.length();
++			String rest = t.substr(1);
++			if (rest.begins_with(" ")) {
++				rest = rest.substr(1);
++			}
++			text_editor->set_line(l, s.substr(0, indent) + rest);
++		} else {
++			text_editor->set_line(l, s.substr(0, min_indent) + "# " + s.substr(min_indent));
++		}
++	}
++	text_editor->end_complex_operation();
++}
++
++void CodeEditorExtraKeys::_key_pressed(int p_action, const String &p_text, int p_caret_back) {
++	ERR_FAIL_NULL(text_editor);
++	if ((Action)p_action != ACTION_NONE) {
++		_run_action((Action)p_action);
++		return;
++	}
++	text_editor->insert_text_at_caret(p_text);
++	if (p_caret_back > 0) {
++		text_editor->set_caret_column(MAX(0, text_editor->get_caret_column() - p_caret_back));
++	}
++}
++
++void CodeEditorExtraKeys::_run_action(Action p_action) {
++	const int line = text_editor->get_caret_line();
++	const int column = text_editor->get_caret_column();
++	const int last_line = text_editor->get_line_count() - 1;
++
++	switch (p_action) {
++		case ACTION_NONE: {
++		} break;
++		case ACTION_TAB: {
++			text_editor->do_indent();
++		} break;
++		case ACTION_UNDO: {
++			text_editor->undo();
++		} break;
++		case ACTION_REDO: {
++			text_editor->redo();
++		} break;
++		case ACTION_LEFT: {
++			if (column > 0) {
++				_move_to(line, column - 1);
++			} else if (line > 0) {
++				_move_to(line - 1, text_editor->get_line(line - 1).length());
++			}
++		} break;
++		case ACTION_RIGHT: {
++			if (column < text_editor->get_line(line).length()) {
++				_move_to(line, column + 1);
++			} else if (line < last_line) {
++				_move_to(line + 1, 0);
++			}
++		} break;
++		case ACTION_UP: {
++			if (line > 0) {
++				_move_to(line - 1, column);
++			}
++		} break;
++		case ACTION_DOWN: {
++			if (line < last_line) {
++				_move_to(line + 1, column);
++			}
++		} break;
++		case ACTION_COPY: {
++			text_editor->copy();
++		} break;
++		case ACTION_CUT: {
++			text_editor->cut();
++		} break;
++		case ACTION_PASTE: {
++			text_editor->paste();
++		} break;
++		case ACTION_SELECT_ALL: {
++			text_editor->select_all();
++		} break;
++		case ACTION_SELECT_WORD: {
++			text_editor->select_word_under_caret();
++		} break;
++		case ACTION_SELECT_LINE: {
++			if (line < last_line) {
++				text_editor->select(line, 0, line + 1, 0);
++			} else {
++				text_editor->select(line, 0, line, text_editor->get_line(line).length());
++			}
++		} break;
++		case ACTION_COMPLETE: {
++			text_editor->request_code_completion(true);
++		} break;
++		case ACTION_DUPLICATE_LINE: {
++			text_editor->duplicate_lines();
++		} break;
++		case ACTION_DELETE_LINE: {
++			text_editor->delete_lines();
++		} break;
++		case ACTION_LINE_START: {
++			_move_to(line, 0);
++		} break;
++		case ACTION_LINE_END: {
++			_move_to(line, text_editor->get_line(line).length());
++		} break;
++		case ACTION_DOC_START: {
++			_move_to(0, 0);
++		} break;
++		case ACTION_DOC_END: {
++			_move_to(last_line, text_editor->get_line(last_line).length());
++		} break;
++		case ACTION_WORD_LEFT: {
++			_word_move(false);
++		} break;
++		case ACTION_WORD_RIGHT: {
++			_word_move(true);
++		} break;
++		case ACTION_BACKSPACE: {
++			text_editor->backspace();
++		} break;
++		case ACTION_DELETE: {
++			if (text_editor->has_selection()) {
++				text_editor->delete_selection();
++			} else if (column < text_editor->get_line(line).length()) {
++				text_editor->remove_text(line, column, line, column + 1);
++			} else if (line < last_line) {
++				text_editor->remove_text(line, column, line + 1, 0);
++			}
++		} break;
++		case ACTION_INDENT: {
++			text_editor->indent_lines();
++		} break;
++		case ACTION_OUTDENT: {
++			text_editor->unindent_lines();
++		} break;
++		case ACTION_MOVE_LINE_UP: {
++			text_editor->move_lines_up();
++		} break;
++		case ACTION_MOVE_LINE_DOWN: {
++			text_editor->move_lines_down();
++		} break;
++		case ACTION_COMMENT: {
++			_toggle_comment();
++		} break;
++		case ACTION_DONE: {
++			text_editor->release_focus();
++		} break;
++	}
++}
++
++void CodeEditorExtraKeys::_editor_focus_changed(bool p_focused) {
++	set_visible(p_focused);
++}
++
++CodeEditorExtraKeys::CodeEditorExtraKeys(CodeEdit *p_text_editor) {
++	text_editor = p_text_editor;
++	set_h_size_flags(Control::SIZE_EXPAND_FILL);
++	add_theme_constant_override("separation", 4 * EDSCALE);
++
++	CodeEditorCursorPad *pad = memnew(CodeEditorCursorPad(text_editor));
++	pad->set_move_callback(callable_mp(this, &CodeEditorExtraKeys::_move_to));
++	add_child(pad);
++
++	select_button = memnew(Button);
++	select_button->set_text("Sel");
++	select_button->set_toggle_mode(true);
++	select_button->set_focus_mode(Control::FOCUS_NONE);
++	select_button->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
++	select_button->set_custom_minimum_size(Size2(48, 44) * EDSCALE);
++	select_button->set_tooltip_text("Selection mode: moving the cursor selects text.");
++	select_button->connect(SceneStringName(toggled), callable_mp(this, &CodeEditorExtraKeys::_select_toggled));
++	add_child(select_button);
++
++	page_button = memnew(Button);
++	page_button->set_focus_mode(Control::FOCUS_NONE);
++	page_button->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
++	page_button->set_custom_minimum_size(Size2(64, 44) * EDSCALE);
++	page_button->set_tooltip_text("Switch between symbols, editing and navigation keys.");
++	page_button->connect(SceneStringName(pressed), callable_mp(this, &CodeEditorExtraKeys::_page_pressed));
++	add_child(page_button);
++
++	scroll = memnew(ScrollContainer);
++	scroll->set_vertical_scroll_mode(ScrollContainer::SCROLL_MODE_DISABLED);
++	scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_AUTO);
++	scroll->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++	add_child(scroll);
++
++	row = memnew(HBoxContainer);
++	row->add_theme_constant_override("separation", 4 * EDSCALE);
++	scroll->add_child(row);
++
++	_build_pages();
++	_show_page(0);
++
++	// Only visible while the code editor is being used.
++	set_visible(false);
++	text_editor->connect(SceneStringName(focus_entered), callable_mp(this, &CodeEditorExtraKeys::_editor_focus_changed).bind(true));
++	text_editor->connect(SceneStringName(focus_exited), callable_mp(this, &CodeEditorExtraKeys::_editor_focus_changed).bind(false));
++}
+diff --git a/editor/gui/code_editor_extra_keys.h b/editor/gui/code_editor_extra_keys.h
+new file mode 100644
+index 0000000..1866150
+--- /dev/null
++++ b/editor/gui/code_editor_extra_keys.h
+@@ -0,0 +1,136 @@
++/**************************************************************************/
++/*  code_editor_extra_keys.h                                              */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "scene/gui/button.h"
++#include "scene/gui/box_container.h"
++
++class CodeEdit;
++class ScrollContainer;
++
++// A draggable pad that moves the caret of a CodeEdit: drag sideways for columns and up/down for lines.
++// It never takes focus, so the code editor and the virtual keyboard stay open.
++class CodeEditorCursorPad : public Button {
++	GDCLASS(CodeEditorCursorPad, Button);
++
++	CodeEdit *text_editor = nullptr;
++	Vector2 accumulated;
++	int preferred_column = 0;
++	Callable move_callback; // (line, column), called for every caret step.
++
++protected:
++	virtual void gui_input(const Ref<InputEvent> &p_event) override;
++
++public:
++	void set_move_callback(const Callable &p_callback) { move_callback = p_callback; }
++	CodeEditorCursorPad(CodeEdit *p_text_editor);
++};
++
++// A scrollable row of keys for code editors on touch devices. The keys are grouped in pages (symbols,
++// editing, navigation); the left side always shows the cursor pad, the selection toggle and a page switch.
++// Adding a key or a page only means adding a line to _build_pages().
++class CodeEditorExtraKeys : public HBoxContainer {
++	GDCLASS(CodeEditorExtraKeys, HBoxContainer);
++
++	enum Action {
++		ACTION_NONE,
++		ACTION_TAB,
++		ACTION_UNDO,
++		ACTION_REDO,
++		ACTION_LEFT,
++		ACTION_RIGHT,
++		ACTION_UP,
++		ACTION_DOWN,
++		ACTION_COPY,
++		ACTION_CUT,
++		ACTION_PASTE,
++		ACTION_SELECT_ALL,
++		ACTION_SELECT_WORD,
++		ACTION_SELECT_LINE,
++		ACTION_COMPLETE,
++		ACTION_DUPLICATE_LINE,
++		ACTION_DELETE_LINE,
++		ACTION_LINE_START,
++		ACTION_LINE_END,
++		ACTION_DOC_START,
++		ACTION_DOC_END,
++		ACTION_WORD_LEFT,
++		ACTION_WORD_RIGHT,
++		ACTION_BACKSPACE,
++		ACTION_DELETE,
++		ACTION_INDENT,
++		ACTION_OUTDENT,
++		ACTION_MOVE_LINE_UP,
++		ACTION_MOVE_LINE_DOWN,
++		ACTION_COMMENT,
++		ACTION_DONE,
++	};
++
++	struct KeyDef {
++		String label;
++		Action action = ACTION_NONE;
++		String text; // Inserted when action is ACTION_NONE.
++		int caret_back = 0;
++	};
++
++	struct Page {
++		String name;
++		Vector<KeyDef> keys;
++	};
++
++	CodeEdit *text_editor = nullptr;
++	ScrollContainer *scroll = nullptr;
++	HBoxContainer *row = nullptr;
++	Button *select_button = nullptr;
++	Button *page_button = nullptr;
++	Vector<Page> pages;
++	int current_page = 0;
++
++	// Selection mode: moves extend the selection from this anchor.
++	bool has_anchor = false;
++	int anchor_line = 0;
++	int anchor_column = 0;
++
++	void _build_pages();
++	void _show_page(int p_page);
++	void _add_key(const KeyDef &p_key);
++	void _key_pressed(int p_action, const String &p_text, int p_caret_back);
++	void _run_action(Action p_action);
++	void _page_pressed();
++	void _select_toggled(bool p_pressed);
++	void _move_to(int p_line, int p_column);
++	void _word_move(bool p_right);
++	void _toggle_comment();
++	void _editor_focus_changed(bool p_focused);
++
++public:
++	CodeEditorExtraKeys(CodeEdit *p_text_editor);
++};
+diff --git a/editor/scene/2d/canvas_editor_joystick.cpp b/editor/scene/2d/canvas_editor_joystick.cpp
+new file mode 100644
+index 0000000..d867862
+--- /dev/null
++++ b/editor/scene/2d/canvas_editor_joystick.cpp
+@@ -0,0 +1,141 @@
++/**************************************************************************/
++/*  canvas_editor_joystick.cpp                                            */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "canvas_editor_joystick.h"
++
++#include "core/input/input_event.h"
++#include "core/object/callable_mp.h"
++#include "editor/themes/editor_scale.h"
++#include "scene/gui/button.h"
++
++float CanvasEditorJoystick::_get_radius() const {
++	return MIN(get_size().x, get_size().y) * 0.5f - 6 * EDSCALE;
++}
++
++Vector2 CanvasEditorJoystick::_get_center() const {
++	// The mode button sits above the stick, so the stick is centered in the lower part.
++	return Vector2(get_size().x * 0.5f, get_size().y - _get_radius() - 6 * EDSCALE);
++}
++
++void CanvasEditorJoystick::_update_from_position(const Vector2 &p_position) {
++	const float radius = MAX(_get_radius(), 1.0f);
++	Vector2 offset = (p_position - _get_center()) / radius;
++	if (offset.length() > 1.0f) {
++		offset = offset.normalized();
++	}
++	stick_value = offset;
++	queue_redraw();
++}
++
++void CanvasEditorJoystick::_release() {
++	if (!dragging) {
++		return;
++	}
++	dragging = false;
++	stick_value = Vector2();
++	set_process(false);
++	queue_redraw();
++	if (pressed_callback.is_valid()) {
++		pressed_callback.call(false);
++	}
++}
++
++void CanvasEditorJoystick::_mode_toggled(bool p_pressed) {
++	mode = p_pressed ? MODE_MOVE : MODE_PAN;
++	mode_button->set_text(p_pressed ? TTR("Move") : TTR("Pan"));
++}
++
++void CanvasEditorJoystick::gui_input(const Ref<InputEvent> &p_event) {
++	Ref<InputEventMouseButton> mb = p_event;
++	if (mb.is_valid() && mb->get_button_index() == MouseButton::LEFT) {
++		if (mb->is_pressed()) {
++			// Only grab the stick area, not the mode button.
++			if (mb->get_position().distance_to(_get_center()) <= _get_radius() * 1.2f) {
++				dragging = true;
++				_update_from_position(mb->get_position());
++				set_process(true);
++				if (pressed_callback.is_valid()) {
++					pressed_callback.call(true);
++				}
++				accept_event();
++			}
++		} else {
++			_release();
++			accept_event();
++		}
++		return;
++	}
++
++	Ref<InputEventMouseMotion> mm = p_event;
++	if (mm.is_valid() && dragging) {
++		_update_from_position(mm->get_position());
++		accept_event();
++	}
++}
++
++Size2 CanvasEditorJoystick::get_minimum_size() const {
++	return Size2(170, 210) * EDSCALE;
++}
++
++void CanvasEditorJoystick::_notification(int p_what) {
++	switch (p_what) {
++		case NOTIFICATION_PROCESS: {
++			if (dragging && motion_callback.is_valid() && stick_value != Vector2()) {
++				motion_callback.call(stick_value, get_process_delta_time());
++			}
++		} break;
++
++		case NOTIFICATION_DRAW: {
++			const Vector2 center = _get_center();
++			const float radius = _get_radius();
++			draw_circle(center, radius, Color(0, 0, 0, 0.25));
++			draw_arc(center, radius, 0, Math::TAU, 48, Color(1, 1, 1, 0.45), 2 * EDSCALE, true);
++			draw_circle(center + stick_value * radius * 0.7f, radius * 0.3f, Color(1, 1, 1, dragging ? 0.75 : 0.45));
++		} break;
++
++		case NOTIFICATION_FOCUS_EXIT:
++		case NOTIFICATION_VISIBILITY_CHANGED: {
++			_release();
++		} break;
++	}
++}
++
++CanvasEditorJoystick::CanvasEditorJoystick() {
++	set_mouse_filter(MOUSE_FILTER_STOP);
++
++	mode_button = memnew(Button);
++	mode_button->set_toggle_mode(true);
++	mode_button->set_text(TTR("Pan"));
++	mode_button->set_tooltip_text(TTR("Joystick mode: Pan moves the view, Move moves the selected nodes."));
++	mode_button->set_position(Vector2(8, 4) * EDSCALE);
++	mode_button->set_custom_minimum_size(Size2(90, 40) * EDSCALE);
++	mode_button->connect("toggled", callable_mp(this, &CanvasEditorJoystick::_mode_toggled));
++	add_child(mode_button);
++}
+diff --git a/editor/scene/2d/canvas_editor_joystick.h b/editor/scene/2d/canvas_editor_joystick.h
+new file mode 100644
+index 0000000..e645e92
+--- /dev/null
++++ b/editor/scene/2d/canvas_editor_joystick.h
+@@ -0,0 +1,78 @@
++/**************************************************************************/
++/*  canvas_editor_joystick.h                                              */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "scene/gui/control.h"
++
++class Button;
++
++// On-screen joystick for touch devices. While held, it calls `motion_callback(Vector2 direction, double delta)`
++// every frame, where direction is in the range -1..1 on each axis.
++class CanvasEditorJoystick : public Control {
++	GDCLASS(CanvasEditorJoystick, Control);
++
++public:
++	enum Mode {
++		MODE_PAN,
++		MODE_MOVE,
++	};
++
++private:
++	Mode mode = MODE_PAN;
++	Button *mode_button = nullptr;
++
++	Vector2 stick_value; // Normalized -1..1.
++	bool dragging = false;
++
++	Callable motion_callback;
++	Callable pressed_callback; // (bool pressed)
++
++	float _get_radius() const;
++	Vector2 _get_center() const;
++	void _update_from_position(const Vector2 &p_position);
++	void _release();
++	void _mode_toggled(bool p_pressed);
++
++protected:
++	void _notification(int p_what);
++
++public:
++	virtual void gui_input(const Ref<InputEvent> &p_event) override;
++	virtual Size2 get_minimum_size() const override;
++
++	void set_callbacks(const Callable &p_motion, const Callable &p_pressed) {
++		motion_callback = p_motion;
++		pressed_callback = p_pressed;
++	}
++	Mode get_mode() const { return mode; }
++
++	CanvasEditorJoystick();
++};
+diff --git a/editor/scene/3d/node_3d_editor_viewport.cpp b/editor/scene/3d/node_3d_editor_viewport.cpp
+index 9f66a0f..f714178 100644
+--- a/editor/scene/3d/node_3d_editor_viewport.cpp
++++ b/editor/scene/3d/node_3d_editor_viewport.cpp
+@@ -4010,6 +4010,7 @@ void Node3DEditorViewport::_update_view_3d_controller(bool p_update_all) {
+ 
+ 		view_3d_controller->set_translation_sensitivity(EDITOR_GET("editors/3d/navigation_feel/translation_sensitivity"));
+ 		view_3d_controller->set_translation_inertia(EDITOR_GET("editors/3d/navigation_feel/translation_inertia"));
++		view_3d_controller->set_two_finger_drag_pans(EDITOR_GET("editors/3d/navigation/two_finger_drag_pans"));
+ 
+ 		view_3d_controller->set_angle_snap_threshold(EDITOR_GET("editors/3d/navigation_feel/angle_snap_threshold"));
+ 
+diff --git a/editor/scene/canvas_item_editor_plugin.cpp b/editor/scene/canvas_item_editor_plugin.cpp
+index fc9ba39..0c56f3b 100644
+--- a/editor/scene/canvas_item_editor_plugin.cpp
++++ b/editor/scene/canvas_item_editor_plugin.cpp
+@@ -46,6 +46,7 @@
+ #include "editor/editor_node.h"
+ #include "editor/editor_string_names.h"
+ #include "editor/editor_undo_redo_manager.h"
++#include "editor/scene/2d/canvas_editor_joystick.h"
+ #include "editor/gui/create_dialog.h"
+ #include "editor/gui/editor_quick_open_dialog.h"
+ #include "editor/gui/editor_toaster.h"
+@@ -1099,6 +1100,61 @@ void CanvasItemEditor::_pan_callback(Vector2 p_scroll_vec, Ref<InputEvent> p_eve
+ 	update_viewport();
+ }
+ 
++void CanvasItemEditor::_joystick_motion(const Vector2 &p_direction, double p_delta) {
++	const float speed = 600.0f; // Screen pixels per second at full deflection.
++	const Vector2 screen_delta = p_direction * speed * p_delta;
++
++	if (joystick->get_mode() == CanvasEditorJoystick::MODE_PAN) {
++		_pan_callback(-screen_delta, Ref<InputEvent>());
++		return;
++	}
++
++	// Move mode: displace the nodes selected when the stick was pressed.
++	joystick_move_accum += screen_delta / zoom;
++	for (const JoystickItemState &state : joystick_items) {
++		CanvasItem *item = ObjectDB::get_instance<CanvasItem>(state.id);
++		if (!item) {
++			continue;
++		}
++		CanvasItem *parent_item = item->get_parent_item();
++		const Transform2D parent_xform = parent_item ? parent_item->get_global_transform() : Transform2D();
++		item->_edit_set_position(state.start_position + parent_xform.affine_inverse().basis_xform(joystick_move_accum));
++	}
++	update_viewport();
++}
++
++void CanvasItemEditor::_joystick_pressed(bool p_pressed) {
++	if (joystick->get_mode() != CanvasEditorJoystick::MODE_MOVE) {
++		return;
++	}
++
++	if (p_pressed) {
++		joystick_items.clear();
++		joystick_move_accum = Vector2();
++		for (CanvasItem *item : _get_edited_canvas_items()) {
++			joystick_items.push_back({ item->get_instance_id(), item->_edit_get_position() });
++		}
++		return;
++	}
++
++	// Released: record one undoable action for the whole movement.
++	if (joystick_move_accum != Vector2() && !joystick_items.is_empty()) {
++		EditorUndoRedoManager *undo_redo = EditorUndoRedoManager::get_singleton();
++		undo_redo->create_action(TTR("Move With Joystick"));
++		for (const JoystickItemState &state : joystick_items) {
++			CanvasItem *item = ObjectDB::get_instance<CanvasItem>(state.id);
++			if (!item) {
++				continue;
++			}
++			undo_redo->add_do_method(item, "_edit_set_position", item->_edit_get_position());
++			undo_redo->add_undo_method(item, "_edit_set_position", state.start_position);
++		}
++		undo_redo->commit_action();
++	}
++	joystick_items.clear();
++	joystick_move_accum = Vector2();
++}
++
+ void CanvasItemEditor::_zoom_callback(float p_zoom_factor, Vector2 p_origin, Ref<InputEvent> p_event) {
+ 	Ref<InputEventMouseButton> mb = p_event;
+ 	if (mb.is_valid()) {
+@@ -4061,6 +4117,14 @@ CanvasItemEditor::CanvasItemEditor() {
+ 	viewport->connect(SceneStringName(gui_input), callable_mp(this, &CanvasItemEditor::_gui_input_viewport));
+ 	viewport->connect(SceneStringName(focus_exited), callable_mp(panner.ptr(), &ViewPanner::release_pan_key));
+ 
++	if (EDITOR_GET("editors/2d/show_touch_joystick")) {
++		joystick = memnew(CanvasEditorJoystick);
++		joystick->set_callbacks(callable_mp(this, &CanvasItemEditor::_joystick_motion), callable_mp(this, &CanvasItemEditor::_joystick_pressed));
++		viewport->add_child(joystick);
++		// Bottom left corner, away from the scroll bars.
++		joystick->set_anchors_and_offsets_preset(Control::PRESET_BOTTOM_LEFT, Control::PRESET_MODE_MINSIZE, 24 * EDSCALE);
++	}
++
+ 	h_scroll = memnew(HScrollBar);
+ 	viewport->add_child(h_scroll);
+ 	h_scroll->connect(SceneStringName(value_changed), callable_mp(this, &CanvasItemEditor::_update_scroll));
+diff --git a/editor/scene/canvas_item_editor_plugin.h b/editor/scene/canvas_item_editor_plugin.h
+index 394afdc..3b91eec 100644
+--- a/editor/scene/canvas_item_editor_plugin.h
++++ b/editor/scene/canvas_item_editor_plugin.h
+@@ -53,6 +53,7 @@ class RichTextLabel;
+ class StyleBoxTexture;
+ class Timer;
+ class ViewPanner;
++class CanvasEditorJoystick;
+ class VScrollBar;
+ class VSeparator;
+ class VSplitContainer;
+@@ -308,6 +309,17 @@ private:
+ 
+ 	Ref<ViewPanner> panner;
+ 	void _pan_callback(Vector2 p_scroll_vec, Ref<InputEvent> p_event);
++
++	// On-screen joystick for touchscreens.
++	CanvasEditorJoystick *joystick = nullptr;
++	struct JoystickItemState {
++		ObjectID id;
++		Point2 start_position;
++	};
++	Vector<JoystickItemState> joystick_items;
++	Vector2 joystick_move_accum;
++	void _joystick_motion(const Vector2 &p_direction, double p_delta);
++	void _joystick_pressed(bool p_pressed);
+ 	void _zoom_callback(float p_zoom_factor, Vector2 p_origin, Ref<InputEvent> p_event);
+ 
+ 	Dictionary _get_context_data();
+diff --git a/editor/script/script_editor_plugin.cpp b/editor/script/script_editor_plugin.cpp
+index 348df2c..3ceb0b4 100644
+--- a/editor/script/script_editor_plugin.cpp
++++ b/editor/script/script_editor_plugin.cpp
+@@ -341,6 +341,7 @@ void DocumentList::drop_data_fw(const Point2 &p_point, const Variant &p_data, Co
+ 
+ void DocumentList::_document_selected(int p_index) {
+ 	document_editor_container->_go_to_tab(item_list->get_item_metadata(p_index), true);
++	document_editor_container->_close_files_drawer();
+ }
+ 
+ void DocumentList::_document_clicked(int p_index, Vector2 p_local_mouse_pos, MouseButton p_mouse_button_index) {
+@@ -674,6 +675,7 @@ void DocumentOutline::_tree_selected() {
+ 	} else if (EditorHelp *eh = Object::cast_to<EditorHelp>(active_editor)) {
+ 		eh->scroll_to_section(line);
+ 	}
++	document_editor_container->_close_files_drawer();
+ }
+ 
+ void DocumentOutline::_toggle_sort(bool p_alphabetic_sort) {
+@@ -2208,19 +2210,13 @@ void DocumentEditorContainer::_notification(int p_what) {
+ 			}
+ 
+ 			last_kb_height = kb_height;
+-			float spacer_height = 0.0f;
+ 
+-			if (EditorNode::get_singleton()->is_portrait()) {
+-				// Reset virtual_keyboard_spacer and let EditorNode handle resizing in portrait mode.
+-				virtual_keyboard_spacer->set_custom_minimum_size(Size2());
+-			} else {
+-				const float status_bar_height = 28 * EDSCALE;
+-				const float control_bottom = get_global_position().y + get_size().y;
+-				const float extra_bottom = get_viewport_rect().size.y - control_bottom;
+-				spacer_height = float(kb_height) - extra_bottom - status_bar_height;
+-				spacer_height = fmax(0, spacer_height);
+-				virtual_keyboard_spacer->set_custom_minimum_size(Size2(0, spacer_height));
++			// EditorNode shrinks the whole editor to the space above the keyboard, so no extra spacer is needed here.
++			virtual_keyboard_spacer->set_custom_minimum_size(Size2());
++			if (!EditorNode::get_singleton()->is_portrait() || EDITOR_GET("interface/touchscreen/script_focus_mode")) {
++				// Give the code as much room as possible while the keyboard is open.
+ 				EditorSceneTabs::get_singleton()->set_visible(kb_height == 0);
++				menu_hb->set_visible(kb_height == 0);
+ 			}
+ 
+ 			// Make sure caret is visible after resize.
+@@ -2229,6 +2225,9 @@ void DocumentEditorContainer::_notification(int p_what) {
+ 					if (CodeEdit *text_editor = code_editor->get_text_editor()) {
+ 						if (text_editor->has_focus()) {
+ 							text_editor->adjust_viewport_to_caret();
++							// The layout is resized after this frame's sort, so scroll to the caret again afterwards.
++							// Otherwise the caret can stay hidden behind the virtual keyboard.
++							callable_mp((TextEdit *)text_editor, &TextEdit::adjust_viewport_to_caret).call_deferred(0);
+ 						}
+ 					}
+ 				}
+@@ -2256,6 +2255,13 @@ void DocumentEditorContainer::_close_builtin_scripts_from_scene(const String &p_
+ 	}
+ }
+ 
++void DocumentEditorContainer::_close_files_drawer() {
++	// On touch devices the document list works like a drawer: picking a document closes it so the code gets the full width.
++	if (toggle_files_button && toggle_files_button->is_pressed() && EDITOR_GET("interface/touchscreen/script_files_drawer")) {
++		toggle_files_button->set_pressed(false);
++	}
++}
++
+ void DocumentEditorContainer::_toggle_files_pressed(bool p_pressed) {
+ 	ERR_FAIL_NULL(list_split);
+ 	list_split->set_visible(p_pressed);
+@@ -4082,7 +4088,7 @@ DocumentEditorContainer::DocumentEditorContainer(bool p_is_main_editor, const St
+ 		es->save_project_metadata();
+ 	}
+ #endif
+-	bool initial_state = EditorSettings::get_singleton()->get_project_metadata("show_files_panel", config_section, true);
++	bool initial_state = EditorSettings::get_singleton()->get_project_metadata("show_files_panel", config_section, !bool(EDITOR_GET("interface/touchscreen/script_files_drawer")));
+ 	toggle_files_button->set_pressed_no_signal(initial_state);
+ 	_toggle_files_pressed(initial_state);
+ 
+diff --git a/editor/script/script_editor_plugin.h b/editor/script/script_editor_plugin.h
+index a3bc1c6..e3a0d30 100644
+--- a/editor/script/script_editor_plugin.h
++++ b/editor/script/script_editor_plugin.h
+@@ -242,6 +242,7 @@ class DocumentEditorContainer : public MarginContainer {
+ 	Button *site_search = nullptr;
+ 
+ 	friend class DocumentList;
++	friend class DocumentOutline;
+ 
+ 	DocumentList *document_list = nullptr;
+ 	HSplitContainer *script_split = nullptr;
+@@ -436,6 +437,7 @@ class DocumentEditorContainer : public MarginContainer {
+ 	void _close_builtin_scripts_from_scene(const String &p_scene);
+ 
+ 	void _toggle_files_pressed(bool p_pressed);
++	void _close_files_drawer();
+ 
+ protected:
+ 	void _notification(int p_what);
+diff --git a/editor/settings/editor_settings.cpp b/editor/settings/editor_settings.cpp
+index cc97008..3b472f0 100644
+--- a/editor/settings/editor_settings.cpp
++++ b/editor/settings/editor_settings.cpp
+@@ -567,7 +567,6 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_ENUM, "interface/editor/appearance/show_update_spinner", 0, "Auto (Disabled),Enabled,Disabled")
+ #endif
+ 
+-	_initial_set("interface/editor/display/keep_screen_on", false, true);
+ 	EDITOR_SETTING_USAGE(Variant::INT, PROPERTY_HINT_RANGE, "interface/editor/timers/low_processor_mode_sleep_usec", 6900, "1,100000,1", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_RESTART_IF_CHANGED)
+ 	// Default unfocused usec sleep is for 10 FPS. Allow an unfocused FPS limit
+ 	// as low as 1 FPS for those who really need low power usage (but don't need
+@@ -620,7 +619,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	// Theme
+ 	EDITOR_SETTING_BASIC(Variant::BOOL, PROPERTY_HINT_ENUM, "interface/theme/follow_system_theme", false, "")
+ 	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/style", "Modern", "Modern,Classic")
+-	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/color_preset", "Default", "Default,Breeze Dark,Godot 2,Godot 3,Gray,Light,Solarized (Dark),Solarized (Light),Black (OLED),Custom")
++	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/color_preset", "Default", "Default,Aurora,Breeze Dark,Ember,Forest,Godot 2,Godot 3,Gray,Light,Liquid Glass (Dark),Liquid Glass (Light),Material 3 (Dark),Material 3 (Light),Midnight Moon,Midnight Sun,Ocean,Sakura,Solarized (Dark),Solarized (Light),Black (OLED),Custom")
+ 	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/spacing_preset", "Default", "Compact,Default,Spacious,Custom")
+ 	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_ENUM, "interface/theme/icon_and_font_color", 0, "Auto,Dark,Light")
+ 	EDITOR_SETTING_BASIC(Variant::COLOR, PROPERTY_HINT_NONE, "interface/theme/base_color", Color(0.14, 0.14, 0.14), "")
+@@ -642,7 +641,20 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	bool has_touchscreen_ui = DisplayServer::get_singleton()->is_touchscreen_available();
+ 	bool is_native_touchscreen = has_touchscreen_ui && !OS::get_singleton()->has_feature("xr_editor"); // Disable some touchscreen settings by default for the XR Editor.
+ 
++	_initial_set("interface/editor/display/keep_screen_on", is_native_touchscreen, true);
+ 	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/enable_touch_optimizations", is_native_touchscreen, "")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/show_code_extra_keys", is_native_touchscreen, "")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/pinch_zoom_code", is_native_touchscreen, "")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/show_quick_buttons", is_native_touchscreen, "")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/script_focus_mode", is_native_touchscreen, "")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/script_files_drawer", is_native_touchscreen, "")
++	set_restart_if_changed("interface/touchscreen/show_quick_buttons", true);
++	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "interface/editor/behavior/autosave_minutes", is_native_touchscreen ? 3 : 0, "0,60,1")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/editor/behavior/autosave_when_app_pauses", is_native_touchscreen, "")
++	set_restart_if_changed("interface/touchscreen/show_code_extra_keys", true);
++	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "interface/touchscreen/screen_edge_margin", is_native_touchscreen ? 12 : 0, "0,64,1")
++	set_restart_if_changed("interface/touchscreen/screen_edge_margin", true);
++	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "interface/touchscreen/touch_target_boost", is_native_touchscreen ? 1 : 0, "0,4,1")
+ 	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/enable_long_press_as_right_click", is_native_touchscreen, "")
+ 	set_restart_if_changed("interface/touchscreen/enable_long_press_as_right_click", true);
+ 	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/haptic_on_long_press", is_native_touchscreen, "")
+@@ -813,7 +825,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	_initial_set("text_editor/appearance/gutters/show_info_gutter", true, true);
+ 
+ 	// Appearance: Minimap
+-	_initial_set("text_editor/appearance/minimap/show_minimap", true, true);
++	_initial_set("text_editor/appearance/minimap/show_minimap", !is_native_touchscreen, true);
+ 	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "text_editor/appearance/minimap/minimap_width", 80, "50,250,1")
+ 
+ 	// Appearance: Drag Info Label
+@@ -1003,6 +1015,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	// 3D: Navigation feel
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/orbit_sensitivity", 0.25, "0.01,20,0.001")
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/translation_sensitivity", 1.0, "0.01,20,0.001")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "editors/3d/navigation/two_finger_drag_pans", is_native_touchscreen, "")
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/orbit_inertia", 0.0, "0,1,0.001")
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/translation_inertia", 0.05, "0,1,0.001")
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/zoom_inertia", 0.05, "0,1,0.001")
+@@ -1030,6 +1043,8 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/view_plane_rotation_gizmo_scale", 1.14, "1.0,2.0,0.01,or_greater");
+ 
+ 	// 2D
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "editors/2d/show_touch_joystick", is_native_touchscreen, "")
++	set_restart_if_changed("editors/2d/show_touch_joystick", true);
+ 	_initial_set("editors/2d/grid_color", Color(1.0, 1.0, 1.0, 0.07), true);
+ 	_initial_set("editors/2d/guides_color", Color(0.6, 0.0, 0.8), true);
+ 	_initial_set("editors/2d/smart_snapping_line_color", Color(0.9, 0.1, 0.1), true);
+diff --git a/editor/settings/input_event_configuration_dialog.cpp b/editor/settings/input_event_configuration_dialog.cpp
+index 04f0896..6dd40b3 100644
+--- a/editor/settings/input_event_configuration_dialog.cpp
++++ b/editor/settings/input_event_configuration_dialog.cpp
+@@ -34,6 +34,10 @@
+ #include "core/object/callable_mp.h"
+ #include "editor/editor_string_names.h"
+ #include "editor/settings/event_listener_line_edit.h"
++#include "editor/settings/visual_input_picker.h"
++#include "scene/gui/scroll_container.h"
++#include "scene/gui/tab_container.h"
++#include "servers/display/display_server.h"
+ #include "editor/themes/editor_scale.h"
+ #include "scene/gui/check_box.h"
+ #include "scene/gui/line_edit.h"
+@@ -499,10 +503,16 @@ void InputEventConfigurationDialog::_input_list_item_selected() {
+ 	TreeItem *selected = input_list_tree->get_selected();
+ 
+ 	// Called form _set_event, do not update for a second time.
+-	if (in_tree_update) {
++	if (in_tree_update || !selected) {
+ 		return;
+ 	}
+ 
++	_apply_list_selection(selected);
++}
++
++void InputEventConfigurationDialog::_apply_list_selection(TreeItem *selected) {
++	ERR_FAIL_NULL(selected);
++
+ 	// Invalid tree selection - type only exists on the "category" items, which are not a valid selection.
+ 	if (selected->has_meta("__type")) {
+ 		return;
+@@ -592,6 +602,88 @@ void InputEventConfigurationDialog::_input_list_item_selected() {
+ 	}
+ }
+ 
++void InputEventConfigurationDialog::_visual_input_picked(int p_type, int p_id, int p_value) {
++	// Make sure the item exists in the list: a search filter may have hidden it.
++	if (!input_list_search->get_text().is_empty()) {
++		input_list_search->clear();
++		_update_input_list();
++	}
++
++	InputType wanted;
++	switch (p_type) {
++		case VisualInputPicker::PICK_KEY:
++			wanted = INPUT_KEY;
++			break;
++		case VisualInputPicker::PICK_MOUSE_BUTTON:
++			wanted = INPUT_MOUSE_BUTTON;
++			break;
++		case VisualInputPicker::PICK_JOY_BUTTON:
++			wanted = INPUT_JOY_BUTTON;
++			break;
++		default:
++			wanted = INPUT_JOY_MOTION;
++			break;
++	}
++
++	for (TreeItem *category = input_list_tree->get_root()->get_first_child(); category; category = category->get_next()) {
++		if ((int)category->get_meta("__type", 0) != (int)wanted) {
++			continue;
++		}
++		for (TreeItem *item = category->get_first_child(); item; item = item->get_next()) {
++			bool match = false;
++			switch (wanted) {
++				case INPUT_KEY:
++					match = (int)item->get_meta("__keycode", 0) == p_id;
++					break;
++				case INPUT_MOUSE_BUTTON:
++				case INPUT_JOY_BUTTON:
++					match = (int)item->get_meta("__index", -1) == p_id;
++					break;
++				default:
++					match = (int)item->get_meta("__axis", -1) == p_id && (int)item->get_meta("__value", 0) == p_value;
++					break;
++			}
++			if (match) {
++				// Selecting the item runs _input_list_item_selected(), which builds the event.
++				// Select the item without running the selection handler through the signal, because
++				// the tree may not report the item as selected yet while the signal is emitted.
++				// The handler is called directly with the item instead.
++				input_list_tree->deselect_all(); // Allows picking the same input twice.
++				in_tree_update = true;
++				category->set_collapsed(false);
++				item->select(0);
++				in_tree_update = false;
++				_apply_list_selection(item);
++				return;
++			}
++		}
++	}
++}
++
++void InputEventConfigurationDialog::_open_visual_picker() {
++	// The picker is shown inside this dialog, in place of the full input list, and built on first use.
++	ERR_FAIL_NULL(visual_picker_button);
++	ERR_FAIL_NULL(manual_list_container);
++
++	if (!visual_picker) {
++		visual_picker = memnew(VisualInputPicker);
++		visual_picker->set_picked_callback(callable_mp(this, &InputEventConfigurationDialog::_visual_input_picked));
++		Node *parent = visual_picker_button->get_parent();
++		ERR_FAIL_NULL(parent);
++		parent->add_child(visual_picker);
++		parent->move_child(visual_picker, visual_picker_button->get_index() + 1);
++		visual_picker->set_visible(false);
++	}
++
++	const bool show_picker = !visual_picker->is_visible();
++	if (show_picker) {
++		visual_picker->set_allowed_types(allowed_input_types & INPUT_KEY, allowed_input_types & INPUT_MOUSE_BUTTON, allowed_input_types & (INPUT_JOY_BUTTON | INPUT_JOY_MOTION));
++	}
++	visual_picker->set_visible(show_picker);
++	manual_list_container->set_visible(!show_picker);
++	visual_picker_button->set_text(show_picker ? TTR("Show Full Input List") : TTR("Pick Visually (Keyboard, Mouse, Gamepad)"));
++}
++
+ void InputEventConfigurationDialog::_device_selection_changed(int p_option_button_index) {
+ 	// Subtract 1 as option index 0 corresponds to "All Devices" (value of -1)
+ 	// and option index 1 corresponds to device 0, etc...
+@@ -692,7 +784,7 @@ void InputEventConfigurationDialog::popup_and_configure(const Ref<InputEvent> &p
+ 		set_title(TTR("Event Configuration"));
+ 	}
+ 
+-	popup_centered(Size2(0, 400) * EDSCALE);
++	popup_centered_clamped(Size2i(Size2(0, 400) * EDSCALE), 0.9);
+ }
+ 
+ Ref<InputEvent> InputEventConfigurationDialog::get_event() const {
+@@ -707,10 +799,22 @@ void InputEventConfigurationDialog::set_allowed_input_types(int p_type_masks) {
+ InputEventConfigurationDialog::InputEventConfigurationDialog() {
+ 	allowed_input_types = INPUT_KEY | INPUT_MOUSE_BUTTON | INPUT_JOY_BUTTON | INPUT_JOY_MOTION;
+ 
+-	set_min_size(Size2i(800, 0) * EDSCALE);
++	// Keep the dialog inside the screen on phones.
++	int min_width = (int)(800 * EDSCALE);
++	if (DisplayServer *display_server = DisplayServer::get_singleton()) {
++		min_width = MIN(min_width, (int)(display_server->window_get_size().x * 0.9));
++	}
++	set_min_size(Size2i(min_width, 0));
++
++	// The content scrolls, so the dialog never grows taller than the screen.
++	ScrollContainer *dialog_scroll = memnew(ScrollContainer);
++	dialog_scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_DISABLED);
++	dialog_scroll->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++	add_child(dialog_scroll);
+ 
+ 	VBoxContainer *main_vbox = memnew(VBoxContainer);
+-	add_child(main_vbox);
++	main_vbox->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++	dialog_scroll->add_child(main_vbox);
+ 
+ 	event_as_text = memnew(Label);
+ 	event_as_text->set_focus_mode(Control::FOCUS_ACCESSIBILITY);
+@@ -728,11 +832,18 @@ InputEventConfigurationDialog::InputEventConfigurationDialog() {
+ 
+ 	main_vbox->add_child(memnew(HSeparator));
+ 
++	visual_picker_button = memnew(Button);
++	visual_picker_button->set_text(TTR("Pick Visually (Keyboard, Mouse, Gamepad)"));
++	visual_picker_button->connect(SceneStringName(pressed), callable_mp(this, &InputEventConfigurationDialog::_open_visual_picker));
++	main_vbox->add_child(visual_picker_button);
++
+ 	// List of all input options to manually select from.
+ 	VBoxContainer *manual_vbox = memnew(VBoxContainer);
+ 	manual_vbox->set_name("Manual Selection");
+ 	manual_vbox->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++	manual_vbox->set_custom_minimum_size(Size2(0, 260) * EDSCALE);
+ 	main_vbox->add_child(manual_vbox);
++	manual_list_container = manual_vbox;
+ 
+ 	input_list_search = memnew(LineEdit);
+ 	input_list_search->set_h_size_flags(Control::SIZE_EXPAND_FILL);
+diff --git a/editor/settings/input_event_configuration_dialog.h b/editor/settings/input_event_configuration_dialog.h
+index dd0aa9b..1044c99 100644
+--- a/editor/settings/input_event_configuration_dialog.h
++++ b/editor/settings/input_event_configuration_dialog.h
+@@ -32,13 +32,17 @@
+ 
+ #include "scene/gui/dialogs.h"
+ 
++class Button;
+ class OptionButton;
+ class Tree;
++class TreeItem;
+ class EventListenerLineEdit;
+ class CheckBox;
+ 
+ // Confirmation Dialog used when configuring an input event.
+ // Separate from ActionMapEditor for code cleanliness and separation of responsibilities.
++class VisualInputPicker;
++
+ class InputEventConfigurationDialog : public ConfirmationDialog {
+ 	GDCLASS(InputEventConfigurationDialog, ConfirmationDialog)
+ private:
+@@ -71,6 +75,10 @@ private:
+ 	// List of All Key/Mouse/Joypad input options.
+ 	int allowed_input_types;
+ 	Tree *input_list_tree = nullptr;
++	// Built the first time it is opened, so the editor does not pay for it (or depend on it) at startup.
++	VisualInputPicker *visual_picker = nullptr;
++	Button *visual_picker_button = nullptr;
++	Control *manual_list_container = nullptr;
+ 	LineEdit *input_list_search = nullptr;
+ 
+ 	// Additional Options, shown depending on event selected
+@@ -125,6 +133,9 @@ private:
+ 	void _update_input_list();
+ 	void _input_list_item_activated();
+ 	void _input_list_item_selected();
++	void _visual_input_picked(int p_type, int p_id, int p_value);
++	void _open_visual_picker();
++	void _apply_list_selection(TreeItem *p_selected);
+ 
+ 	void _mod_toggled(bool p_checked, int p_index);
+ 	void _autoremap_command_or_control_toggled(bool p_checked);
+diff --git a/editor/settings/visual_input_picker.cpp b/editor/settings/visual_input_picker.cpp
+new file mode 100644
+index 0000000..3671607
+--- /dev/null
++++ b/editor/settings/visual_input_picker.cpp
+@@ -0,0 +1,374 @@
++/**************************************************************************/
++/*  visual_input_picker.cpp                                               */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "visual_input_picker.h"
++
++#include "core/input/input_enums.h"
++#include "core/object/callable_mp.h"
++#include "core/os/keyboard.h"
++#include "editor/themes/editor_scale.h"
++#include "scene/gui/box_container.h"
++#include "scene/gui/button.h"
++#include "scene/gui/flow_container.h"
++#include "scene/gui/grid_container.h"
++#include "scene/gui/scroll_container.h"
++
++Button *VisualInputPicker::_make_button(const String &p_text, int p_type, int p_id, int p_value, const Size2 &p_min_size) {
++	Button *b = memnew(Button);
++	b->set_text(p_text);
++	b->set_custom_minimum_size(p_min_size * EDSCALE);
++	b->set_clip_text(true);
++	b->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
++	b->connect(SceneStringName(pressed), callable_mp(this, &VisualInputPicker::_picked).bind(p_type, p_id, p_value));
++	if (p_type == PICK_KEY) {
++		keys_on_keyboard_page.insert(p_id);
++	}
++	return b;
++}
++
++Control *VisualInputPicker::_make_spacer(const Size2 &p_min_size) {
++	Control *c = memnew(Control);
++	c->set_custom_minimum_size(p_min_size * EDSCALE);
++	return c;
++}
++
++HBoxContainer *VisualInputPicker::_make_key_row(const Vector<Pair<String, int>> &p_keys, float p_unit) {
++	HBoxContainer *row = memnew(HBoxContainer);
++	row->add_theme_constant_override("separation", 4 * EDSCALE);
++	for (const Pair<String, int> &kv : p_keys) {
++		if (kv.second == -1) {
++			row->add_child(_make_spacer(Size2(p_unit * 0.5, 4)));
++			continue;
++		}
++		// Width follows the label length so wide keys (Backspace, Enter, Space) get more room.
++		const float width = kv.first == "Space" ? p_unit * 5 : MAX(p_unit, 10.0f * kv.first.length() + 16);
++		row->add_child(_make_button(kv.first, PICK_KEY, kv.second, 0, Size2(width, 44)));
++	}
++	return row;
++}
++
++void VisualInputPicker::_picked(int p_type, int p_id, int p_value) {
++	if (picked_callback.is_valid()) {
++		picked_callback.call(p_type, p_id, p_value);
++	}
++}
++
++void VisualInputPicker::_build_keyboard() {
++	ScrollContainer *scroll = memnew(ScrollContainer);
++	scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_AUTO);
++	scroll->set_vertical_scroll_mode(ScrollContainer::SCROLL_MODE_AUTO);
++	_add_page(0, scroll);
++
++	VBoxContainer *rows = memnew(VBoxContainer);
++	rows->add_theme_constant_override("separation", 4 * EDSCALE);
++	scroll->add_child(rows);
++
++	const float u = 44;
++	typedef Vector<Pair<String, int>> Row;
++
++	auto add = [](Row &r, const String &p_label, Key p_key) {
++		r.push_back(Pair<String, int>(p_label, (int)p_key));
++	};
++
++	Row r0;
++	add(r0, "Esc", Key::ESCAPE);
++	r0.push_back(Pair<String, int>("", -1));
++	for (int i = 0; i < 12; i++) {
++		add(r0, "F" + itos(i + 1), (Key)((int)Key::F1 + i));
++	}
++	rows->add_child(_make_key_row(r0, u));
++
++	Row r1;
++	add(r1, "`", Key::QUOTELEFT);
++	for (int i = 1; i <= 9; i++) {
++		add(r1, itos(i), (Key)((int)Key::KEY_0 + i));
++	}
++	add(r1, "0", Key::KEY_0);
++	add(r1, "-", Key::MINUS);
++	add(r1, "=", Key::EQUAL);
++	add(r1, "Backspace", Key::BACKSPACE);
++	rows->add_child(_make_key_row(r1, u));
++
++	Row r2;
++	add(r2, "Tab", Key::TAB);
++	const char *top = "QWERTYUIOP";
++	for (int i = 0; top[i]; i++) {
++		add(r2, String::chr(top[i]), (Key)((int)Key::A + (top[i] - 'A')));
++	}
++	add(r2, "[", Key::BRACKETLEFT);
++	add(r2, "]", Key::BRACKETRIGHT);
++	add(r2, "\\", Key::BACKSLASH);
++	rows->add_child(_make_key_row(r2, u));
++
++	Row r3;
++	add(r3, "Caps", Key::CAPSLOCK);
++	const char *mid = "ASDFGHJKL";
++	for (int i = 0; mid[i]; i++) {
++		add(r3, String::chr(mid[i]), (Key)((int)Key::A + (mid[i] - 'A')));
++	}
++	add(r3, ";", Key::SEMICOLON);
++	add(r3, "'", Key::APOSTROPHE);
++	add(r3, "Enter", Key::ENTER);
++	rows->add_child(_make_key_row(r3, u));
++
++	Row r4;
++	add(r4, "Shift", Key::SHIFT);
++	const char *bot = "ZXCVBNM";
++	for (int i = 0; bot[i]; i++) {
++		add(r4, String::chr(bot[i]), (Key)((int)Key::A + (bot[i] - 'A')));
++	}
++	add(r4, ",", Key::COMMA);
++	add(r4, ".", Key::PERIOD);
++	add(r4, "/", Key::SLASH);
++	rows->add_child(_make_key_row(r4, u));
++
++	Row r5;
++	add(r5, "Ctrl", Key::CTRL);
++	add(r5, "Alt", Key::ALT);
++	add(r5, "Space", Key::SPACE);
++	add(r5, "Left", Key::LEFT);
++	add(r5, "Up", Key::UP);
++	add(r5, "Down", Key::DOWN);
++	add(r5, "Right", Key::RIGHT);
++	rows->add_child(_make_key_row(r5, u));
++
++	Row r6;
++	add(r6, "Ins", Key::INSERT);
++	add(r6, "Del", Key::KEY_DELETE);
++	add(r6, "Home", Key::HOME);
++	add(r6, "End", Key::END);
++	add(r6, "PgUp", Key::PAGEUP);
++	add(r6, "PgDn", Key::PAGEDOWN);
++	rows->add_child(_make_key_row(r6, u));
++}
++
++void VisualInputPicker::_build_more_keys() {
++	ScrollContainer *scroll = memnew(ScrollContainer);
++	scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_DISABLED);
++	_add_page(3, scroll);
++
++	HFlowContainer *flow = memnew(HFlowContainer);
++	flow->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++	flow->add_theme_constant_override("h_separation", 4 * EDSCALE);
++	flow->add_theme_constant_override("v_separation", 4 * EDSCALE);
++	scroll->add_child(flow);
++
++	// Every key Godot knows about that has no button on the keyboard page (keypad, media, browser, function keys 13+, ...).
++	HashSet<int> added;
++	for (int i = 0; i < keycode_get_count(); i++) {
++		const int keycode = keycode_get_value_by_index(i);
++		if (keys_on_keyboard_page.has(keycode) || added.has(keycode)) {
++			continue;
++		}
++		added.insert(keycode);
++		flow->add_child(_make_button(keycode_get_name_by_index(i), PICK_KEY, keycode, 0, Size2(70, 44)));
++	}
++}
++
++void VisualInputPicker::_build_mouse() {
++	GridContainer *grid = memnew(GridContainer);
++	grid->set_columns(3);
++	grid->add_theme_constant_override("h_separation", 6 * EDSCALE);
++	grid->add_theme_constant_override("v_separation", 6 * EDSCALE);
++	_add_page(1, grid);
++
++	struct Entry {
++		const char *label;
++		MouseButton button;
++	};
++	const Entry entries[] = {
++		{ "Left Button", MouseButton::LEFT },
++		{ "Middle Button", MouseButton::MIDDLE },
++		{ "Right Button", MouseButton::RIGHT },
++		{ "Wheel Up", MouseButton::WHEEL_UP },
++		{ "Wheel Down", MouseButton::WHEEL_DOWN },
++		{ "Extra Button 1", MouseButton::MB_XBUTTON1 },
++		{ "Wheel Left", MouseButton::WHEEL_LEFT },
++		{ "Wheel Right", MouseButton::WHEEL_RIGHT },
++		{ "Extra Button 2", MouseButton::MB_XBUTTON2 },
++	};
++	for (const Entry &e : entries) {
++		Button *b = _make_button(e.label, PICK_MOUSE_BUTTON, (int)e.button, 0, Size2(150, 56));
++		b->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++		grid->add_child(b);
++	}
++}
++
++void VisualInputPicker::_build_gamepad() {
++	ScrollContainer *scroll = memnew(ScrollContainer);
++	_add_page(2, scroll);
++
++	VBoxContainer *root = memnew(VBoxContainer);
++	root->add_theme_constant_override("separation", 6 * EDSCALE);
++	scroll->add_child(root);
++
++	const Size2 s(90, 48);
++
++	// Shoulders and triggers.
++	HBoxContainer *top = memnew(HBoxContainer);
++	top->add_child(_make_button("L2", PICK_JOY_AXIS, (int)JoyAxis::TRIGGER_LEFT, 1, s));
++	top->add_child(_make_button("L1", PICK_JOY_BUTTON, (int)JoyButton::LEFT_SHOULDER, 0, s));
++	top->add_child(_make_spacer(Size2(60, 4)));
++	top->add_child(_make_button("Back", PICK_JOY_BUTTON, (int)JoyButton::BACK, 0, s));
++	top->add_child(_make_button("Guide", PICK_JOY_BUTTON, (int)JoyButton::GUIDE, 0, s));
++	top->add_child(_make_button("Start", PICK_JOY_BUTTON, (int)JoyButton::START, 0, s));
++	top->add_child(_make_spacer(Size2(60, 4)));
++	top->add_child(_make_button("R1", PICK_JOY_BUTTON, (int)JoyButton::RIGHT_SHOULDER, 0, s));
++	top->add_child(_make_button("R2", PICK_JOY_AXIS, (int)JoyAxis::TRIGGER_RIGHT, 1, s));
++	root->add_child(top);
++
++	HBoxContainer *middle = memnew(HBoxContainer);
++	middle->add_theme_constant_override("separation", 40 * EDSCALE);
++	root->add_child(middle);
++
++	// D-pad.
++	GridContainer *dpad = memnew(GridContainer);
++	dpad->set_columns(3);
++	dpad->add_child(_make_spacer(s));
++	dpad->add_child(_make_button("Up", PICK_JOY_BUTTON, (int)JoyButton::DPAD_UP, 0, s));
++	dpad->add_child(_make_spacer(s));
++	dpad->add_child(_make_button("Left", PICK_JOY_BUTTON, (int)JoyButton::DPAD_LEFT, 0, s));
++	dpad->add_child(_make_spacer(s));
++	dpad->add_child(_make_button("Right", PICK_JOY_BUTTON, (int)JoyButton::DPAD_RIGHT, 0, s));
++	dpad->add_child(_make_spacer(s));
++	dpad->add_child(_make_button("Down", PICK_JOY_BUTTON, (int)JoyButton::DPAD_DOWN, 0, s));
++	dpad->add_child(_make_spacer(s));
++	middle->add_child(dpad);
++
++	// Face buttons.
++	GridContainer *face = memnew(GridContainer);
++	face->set_columns(3);
++	face->add_child(_make_spacer(s));
++	face->add_child(_make_button("Y", PICK_JOY_BUTTON, (int)JoyButton::Y, 0, s));
++	face->add_child(_make_spacer(s));
++	face->add_child(_make_button("X", PICK_JOY_BUTTON, (int)JoyButton::X, 0, s));
++	face->add_child(_make_spacer(s));
++	face->add_child(_make_button("B", PICK_JOY_BUTTON, (int)JoyButton::B, 0, s));
++	face->add_child(_make_spacer(s));
++	face->add_child(_make_button("A", PICK_JOY_BUTTON, (int)JoyButton::A, 0, s));
++	face->add_child(_make_spacer(s));
++	middle->add_child(face);
++
++	// Less common buttons.
++	HBoxContainer *extra = memnew(HBoxContainer);
++	extra->add_child(_make_button("Misc", PICK_JOY_BUTTON, (int)JoyButton::MISC1, 0, s));
++	extra->add_child(_make_button("Paddle 1", PICK_JOY_BUTTON, (int)JoyButton::PADDLE1, 0, s));
++	extra->add_child(_make_button("Paddle 2", PICK_JOY_BUTTON, (int)JoyButton::PADDLE2, 0, s));
++	extra->add_child(_make_button("Paddle 3", PICK_JOY_BUTTON, (int)JoyButton::PADDLE3, 0, s));
++	extra->add_child(_make_button("Paddle 4", PICK_JOY_BUTTON, (int)JoyButton::PADDLE4, 0, s));
++	extra->add_child(_make_button("Touchpad", PICK_JOY_BUTTON, (int)JoyButton::TOUCHPAD, 0, s));
++	root->add_child(extra);
++
++	// Sticks: press, and the four directions of each axis.
++	struct Stick {
++		const char *name;
++		JoyButton press;
++		JoyAxis x;
++		JoyAxis y;
++	};
++	const Stick sticks[] = {
++		{ "Left Stick", JoyButton::LEFT_STICK, JoyAxis::LEFT_X, JoyAxis::LEFT_Y },
++		{ "Right Stick", JoyButton::RIGHT_STICK, JoyAxis::RIGHT_X, JoyAxis::RIGHT_Y },
++	};
++	for (const Stick &st : sticks) {
++		HBoxContainer *line = memnew(HBoxContainer);
++		line->add_child(_make_button(String(st.name) + " Click", PICK_JOY_BUTTON, (int)st.press, 0, Size2(150, 48)));
++		line->add_child(_make_button("Up", PICK_JOY_AXIS, (int)st.y, -1, s));
++		line->add_child(_make_button("Down", PICK_JOY_AXIS, (int)st.y, 1, s));
++		line->add_child(_make_button("Left", PICK_JOY_AXIS, (int)st.x, -1, s));
++		line->add_child(_make_button("Right", PICK_JOY_AXIS, (int)st.x, 1, s));
++		root->add_child(line);
++	}
++}
++
++void VisualInputPicker::_add_page(int p_index, Control *p_page) {
++	pages[p_index] = p_page;
++	p_page->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++	p_page->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++	p_page->set_custom_minimum_size(Size2(0, 230) * EDSCALE);
++	p_page->set_visible(false);
++	add_child(p_page);
++}
++
++void VisualInputPicker::_show_page(int p_page) {
++	for (int i = 0; i < PAGE_COUNT; i++) {
++		if (pages[i]) {
++			pages[i]->set_visible(i == p_page);
++		}
++		if (tab_buttons[i]) {
++			tab_buttons[i]->set_pressed_no_signal(i == p_page);
++		}
++	}
++}
++
++void VisualInputPicker::set_allowed_types(bool p_keys, bool p_mouse, bool p_gamepad) {
++	page_allowed[0] = p_keys;
++	page_allowed[1] = p_mouse;
++	page_allowed[2] = p_gamepad;
++	page_allowed[3] = p_keys;
++
++	int first_allowed = -1;
++	for (int i = 0; i < PAGE_COUNT; i++) {
++		if (tab_buttons[i]) {
++			tab_buttons[i]->set_visible(page_allowed[i]);
++		}
++		if (page_allowed[i] && first_allowed == -1) {
++			first_allowed = i;
++		}
++	}
++	if (first_allowed != -1) {
++		_show_page(first_allowed);
++	}
++}
++
++VisualInputPicker::VisualInputPicker() {
++	set_v_size_flags(Control::SIZE_EXPAND_FILL);
++
++	HBoxContainer *tabs = memnew(HBoxContainer);
++	add_child(tabs);
++	const char *titles[PAGE_COUNT] = { "Keyboard", "Mouse", "Gamepad", "More Keys" };
++	for (int i = 0; i < PAGE_COUNT; i++) {
++		Button *b = memnew(Button);
++		b->set_text(titles[i]);
++		b->set_toggle_mode(true);
++		b->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++		b->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++		b->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
++		b->connect(SceneStringName(pressed), callable_mp(this, &VisualInputPicker::_show_page).bind(i));
++		tabs->add_child(b);
++		tab_buttons[i] = b;
++	}
++
++	_build_keyboard();
++	_build_mouse();
++	_build_gamepad();
++	_build_more_keys(); // After the keyboard page, so it only lists the keys that are not there yet.
++	_show_page(0);
++}
