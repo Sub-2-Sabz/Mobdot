@@ -36,7 +36,12 @@ jobs:
           submodules: recursive
 
       - name: Apply mobile UI patch
-        run: git apply godot-mobile-ui.patch
+        run: |
+          # The patch is split in parts (godot-mobile-ui-1.patch, -2, ...) because large files are cut off by some upload methods.
+          for p in $(ls godot-mobile-ui-*.patch | sort -V); do
+            echo "Applying $p"
+            git apply "$p"
+          done
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
