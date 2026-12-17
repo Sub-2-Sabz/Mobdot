@@ -354,7 +354,7 @@ index 5cd9157..c3cd503 100644
  
  	void start(Ref<RemoteDebuggerPeer> p_peer);
 diff --git a/editor/editor_node.cpp b/editor/editor_node.cpp
-index 2fb7e6c..7e066c7 100644
+index 2fb7e6c..69ac000 100644
 --- a/editor/editor_node.cpp
 +++ b/editor/editor_node.cpp
 @@ -55,6 +55,7 @@
@@ -374,15 +374,17 @@ index 2fb7e6c..7e066c7 100644
  #include "editor/shader/shader_text_editor.h"
  #include "editor/themes/editor_color_map.h"
  #include "editor/themes/editor_scale.h"
-@@ -159,6 +162,7 @@
+@@ -159,6 +162,9 @@
  #include "scene/2d/node_2d.h"
  #include "scene/3d/bone_attachment_3d.h"
  #include "scene/animation/animation_tree.h"
++#include "scene/gui/text_edit.h"
++#include "scene/gui/line_edit.h"
 +#include "scene/gui/button.h"
  #include "scene/gui/color_picker.h"
  #include "scene/gui/control.h"
  #include "scene/gui/dialogs.h"
-@@ -804,6 +808,11 @@ void EditorNode::_update_theme(bool p_skip_creation) {
+@@ -804,6 +810,11 @@ void EditorNode::_update_theme(bool p_skip_creation) {
  
  		if (main_menu_button != nullptr) {
  			main_menu_button->set_button_icon(theme->get_icon(SNAME("TripleBar"), EditorStringName(EditorIcons)));
@@ -394,7 +396,7 @@ index 2fb7e6c..7e066c7 100644
  		}
  
  		editor_main_screen->add_theme_style_override(SceneStringName(panel), theme->get_stylebox(SNAME("Content"), EditorStringName(EditorStyles)));
-@@ -990,11 +999,28 @@ void EditorNode::_notification(int p_what) {
+@@ -990,12 +1001,24 @@ void EditorNode::_notification(int p_what) {
  			}
  
  #ifdef ANDROID_ENABLED
@@ -405,26 +407,22 @@ index 2fb7e6c..7e066c7 100644
  					last_vk_height = vk_height;
 +					// The whole editor shrinks to the space above the keyboard, in portrait and landscape.
  					vk_spacer->set_custom_minimum_size(Size2(0, vk_height));
-+
-+					if (!portrait_mode) {
-+						// In landscape the keyboard covers more than half of the screen. Hide the title bar and the
-+						// bottom panel while it is open, so the code or the property being edited gets the room.
-+						const bool keyboard_open = vk_height > 0;
-+						if (keyboard_open) {
-+							hid_bottom_panel = bottom_panel->is_visible();
-+							title_bar->hide();
-+							bottom_panel->hide();
-+						} else {
-+							title_bar->show();
-+							if (hid_bottom_panel) {
-+								bottom_panel->show();
-+							}
-+						}
-+					}
  				}
++
++				const bool keyboard_open = vk_height > 0;
++				// Landscape: the keyboard covers more than half of the screen, so the title bar and bottom panel go away.
++				const bool compact = keyboard_open && !portrait_mode;
++				// Typing in a script or shader: only the editor stays, so the code and the key bar are never under the keyboard.
++				const bool typing = keyboard_open && (!portrait_mode || bool(EDITOR_GET("interface/touchscreen/script_focus_mode"))) && _is_typing_in_main_screen();
++				const int layout = (compact ? 1 : 0) | (typing ? 2 : 0);
++				if (layout != last_keyboard_layout) {
++					last_keyboard_layout = layout;
++					_apply_keyboard_layout(compact, typing);
++				}
  			}
  #endif
-@@ -1136,6 +1162,12 @@ void EditorNode::_notification(int p_what) {
+ 		} break;
+@@ -1136,6 +1159,12 @@ void EditorNode::_notification(int p_what) {
  			callable_mp(gdextension_manager, &GDExtensionManager::reload_extensions).call_deferred();
  		} break;
  
@@ -437,7 +435,7 @@ index 2fb7e6c..7e066c7 100644
  		case NOTIFICATION_APPLICATION_FOCUS_OUT: {
  			// Save on focus loss before applying the FPS limit to avoid slowing down the saving process.
  			if (EDITOR_GET("interface/editor/behavior/save_on_focus_loss")) {
-@@ -1157,6 +1189,7 @@ void EditorNode::_notification(int p_what) {
+@@ -1157,6 +1186,7 @@ void EditorNode::_notification(int p_what) {
  		} break;
  
  		case EditorSettings::NOTIFICATION_EDITOR_SETTINGS_CHANGED: {
@@ -445,247 +443,10 @@ index 2fb7e6c..7e066c7 100644
  			if (EditorSettings::get_singleton()->check_changed_settings_in_group("filesystem/file_dialog")) {
  				FileDialog::set_default_show_hidden_files(EDITOR_GET("filesystem/file_dialog/show_hidden_files"));
  				FileDialog::set_default_display_mode(EDITOR_GET("filesystem/file_dialog/display_mode"));
-@@ -2505,6 +2538,52 @@ int EditorNode::_save_external_resources(bool p_also_save_external_data) {
+@@ -2505,6 +2535,52 @@ int EditorNode::_save_external_resources(bool p_also_save_external_data) {
  	return saved;
  }
  
 +void EditorNode::_silent_save_everything() {
 +	// Saves every open scene that already has a file, plus all open scripts. Scenes that were never saved are
-+	// skipped so that no dialog can pop up while the user is doing something else. Used by the autosave timer
-+	// and when the app goes to the background (Android can close background apps without warning).
-+	if (EditorFileSystem::get_singleton() && EditorFileSystem::get_singleton()->is_scanning()) {
-+		return;
-+	}
-+	for (int i = 0; i < editor_data.get_edited_scene_count(); i++) {
-+		if (!is_scene_unsaved(i)) {
-+			continue;
-+		}
-+		const Node *scene = editor_data.get_edited_scene_root(i);
-+		if (!scene) {
-+			continue;
-+		}
-+		const String scene_path = scene->get_scene_file_path();
-+		if (scene_path.is_empty() || !FileAccess::exists(scene_path)) {
-+			continue;
-+		}
-+		_save_scene(scene_path, i);
-+	}
-+	if (ScriptEditor::get_singleton()) {
-+		ScriptEditor::get_singleton()->save_all_scripts();
-+	}
-+	save_editor_layout_delayed();
-+}
-+
-+void EditorNode::_update_autosave_timer() {
-+	if (!autosave_timer) {
-+		return;
-+	}
-+	const int minutes = EDITOR_GET("interface/editor/behavior/autosave_minutes");
-+	if (minutes <= 0) {
-+		autosave_timer->set_autostart(false);
-+		autosave_timer->stop();
-+		return;
-+	}
-+	autosave_timer->set_wait_time(minutes * 60.0);
-+	if (autosave_timer->is_inside_tree()) {
-+		autosave_timer->start();
-+	} else {
-+		// The editor is still being built: the timer starts by itself once it enters the tree.
-+		autosave_timer->set_autostart(true);
-+	}
-+}
-+
- void EditorNode::_save_scene_silently() {
- 	// Save scene without displaying progress dialog. Used to work around
- 	// errors about parent node being busy setting up children
-@@ -5689,6 +5768,31 @@ void EditorNode::_quick_opened(const String &p_file_path) {
- 	load_scene_or_resource(p_file_path);
- }
- 
-+void EditorNode::_toggle_2d_3d() {
-+	ERR_FAIL_NULL(editor_main_screen);
-+	Control *editor_2d = CanvasItemEditor::get_singleton();
-+	Control *editor_3d = Node3DEditor::get_singleton();
-+	if (!editor_2d || !editor_3d || editor_2d->get_parent() != editor_3d->get_parent()) {
-+		return;
-+	}
-+	const int idx_2d = editor_main_screen->get_tab_idx_from_control(editor_2d);
-+	const int idx_3d = editor_main_screen->get_tab_idx_from_control(editor_3d);
-+	if (idx_2d < 0 || idx_3d < 0) {
-+		return;
-+	}
-+	editor_main_screen->set_current_tab(editor_main_screen->get_current_tab() == idx_2d ? idx_3d : idx_2d);
-+}
-+
-+void EditorNode::_update_toggle_2d_3d_button(int p_tab) {
-+	if (!toggle_2d_3d_button || !editor_main_screen) {
-+		return;
-+	}
-+	Control *editor_3d = Node3DEditor::get_singleton();
-+	const bool in_3d = editor_3d && editor_main_screen->get_tab_idx_from_control(editor_3d) == editor_main_screen->get_current_tab();
-+	// The button shows the editor it will switch to.
-+	toggle_2d_3d_button->set_text(in_3d ? "2D" : "3D");
-+}
-+
- void EditorNode::_project_run_started() {
- 	if (bool(EDITOR_GET("run/output/always_clear_output_on_play"))) {
- 		log->clear();
-@@ -8541,6 +8645,13 @@ void EditorNode::_touch_actions_panel_mode_changed() {
- void EditorNode::_screen_orientation_changed(int p_new_orientation) {
- 	portrait_mode = p_new_orientation == DisplayServerEnums::SENSOR_ORIENTATION_PORTRAIT;
- 	vk_spacer->set_custom_minimum_size(Size2()); // Reset size.
-+	// Show what was hidden for the keyboard, and let the next process step apply the new layout.
-+	title_bar->show();
-+	if (hid_bottom_panel) {
-+		bottom_panel->show();
-+		hid_bottom_panel = false;
-+	}
-+	last_vk_height = -1;
- }
- #endif
- 
-@@ -8916,6 +9027,14 @@ EditorNode::EditorNode() {
- #ifdef ANDROID_ENABLED
- 	base_vbox = memnew(VBoxContainer);
- 	base_vbox->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT, Control::PRESET_MODE_MINSIZE, theme->get_constant(SNAME("window_border_margin"), EditorStringName(Editor)));
-+	{
-+		// Rounded screen corners and gesture bars can hide the edges of the window on phones.
-+		// Keep the editor away from the left, right and bottom edges by a configurable margin.
-+		const float edge_margin = (int)EDITOR_GET("interface/touchscreen/screen_edge_margin") * EDSCALE;
-+		base_vbox->set_offset(SIDE_LEFT, base_vbox->get_offset(SIDE_LEFT) + edge_margin);
-+		base_vbox->set_offset(SIDE_RIGHT, base_vbox->get_offset(SIDE_RIGHT) - edge_margin);
-+		base_vbox->set_offset(SIDE_BOTTOM, base_vbox->get_offset(SIDE_BOTTOM) - edge_margin);
-+	}
- 
- 	title_bar = memnew(EditorTitleBar);
- 	base_vbox->add_child(title_bar);
-@@ -9383,6 +9502,53 @@ EditorNode::EditorNode() {
- 
- 	right_menu_hb->add_child(renderer);
- 
-+	// Dedicated button to flip between the 2D and 3D editors with one tap.
-+	toggle_2d_3d_button = memnew(Button);
-+	toggle_2d_3d_button->set_flat(true);
-+	toggle_2d_3d_button->set_focus_mode(Control::FOCUS_ACCESSIBILITY);
-+	toggle_2d_3d_button->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
-+	toggle_2d_3d_button->set_custom_minimum_size(Size2(56, 0) * EDSCALE);
-+	toggle_2d_3d_button->set_tooltip_text(TTR("Switch between the 2D and 3D editors."));
-+	toggle_2d_3d_button->set_accessibility_name(TTRC("Switch between 2D and 3D"));
-+	toggle_2d_3d_button->connect(SceneStringName(pressed), callable_mp(this, &EditorNode::_toggle_2d_3d));
-+	right_menu_hb->add_child(toggle_2d_3d_button);
-+	right_menu_hb->move_child(toggle_2d_3d_button, 0);
-+	editor_main_screen->connect("tab_changed", callable_mp(this, &EditorNode::_update_toggle_2d_3d_button));
-+	_update_toggle_2d_3d_button();
-+
-+	// Undo, redo and save are always one tap away. On a phone the Scene menu is slow to reach.
-+	if (EDITOR_GET("interface/touchscreen/show_quick_buttons")) {
-+		struct QuickButton {
-+			Button **button;
-+			int option;
-+			const char *tooltip;
-+		};
-+		const QuickButton quick_buttons[] = {
-+			{ &quick_undo_button, SCENE_UNDO, "Undo" },
-+			{ &quick_redo_button, SCENE_REDO, "Redo" },
-+			{ &quick_save_button, SCENE_SAVE_SCENE, "Save the current scene." },
-+		};
-+		int quick_index = 0;
-+		for (const QuickButton &qb : quick_buttons) {
-+			Button *b = memnew(Button);
-+			b->set_flat(true);
-+			b->set_focus_mode(Control::FOCUS_NONE);
-+			b->set_tooltip_text(TTR(qb.tooltip));
-+			b->set_custom_minimum_size(Size2(44, 0) * EDSCALE);
-+			b->connect(SceneStringName(pressed), callable_mp(this, &EditorNode::_menu_option).bind(qb.option));
-+			right_menu_hb->add_child(b);
-+			right_menu_hb->move_child(b, quick_index++);
-+			*qb.button = b;
-+		}
-+	}
-+
-+	// Autosave: saves open scenes and scripts every few minutes, so a crash or a closed background app loses little.
-+	autosave_timer = memnew(Timer);
-+	autosave_timer->set_one_shot(false);
-+	autosave_timer->connect("timeout", callable_mp(this, &EditorNode::_silent_save_everything));
-+	add_child(autosave_timer);
-+	_update_autosave_timer();
-+
- 	if (can_expand) {
- 		// Add spacer to avoid other controls under the window minimize/maximize/close buttons (right side).
- 		right_menu_spacer = memnew(Control);
-@@ -9482,6 +9648,11 @@ EditorNode::EditorNode() {
- 	log = memnew(EditorLog);
- 	editor_dock_manager->add_dock(log);
- 
-+	// Console for running expressions in the editor or in the running game.
-+	editor_dock_manager->add_dock(memnew(EditorConsole));
-+	editor_dock_manager->add_dock(memnew(TextureGraphEditor));
-+	editor_dock_manager->add_dock(memnew(GitClientDock));
-+
- 	center_split->connect(SceneStringName(resized), callable_mp(this, &EditorNode::_vp_resized));
- 
- 	native_shader_source_visualizer = memnew(EditorNativeShaderSourceVisualizer);
-@@ -9905,7 +10076,15 @@ EditorNode::EditorNode() {
- 		if (AssetLibraryEditorPlugin::get_library()) {
- 			asset_lib_key = AssetLibraryEditorPlugin::get_library()->get_effective_layout_key();
- 		}
-+#ifdef ANDROID_ENABLED
-+		// The shader editor is a main screen tab on Android, see ShaderEditorPlugin.
-+		const String shader_main_key = ShaderEditorPlugin::get_singleton()->get_shader_dock()->get_effective_layout_key();
-+		const String texture_graph_key = TextureGraphEditor::get_singleton()->get_effective_layout_key();
-+		const String git_key = GitClientDock::get_singleton()->get_effective_layout_key();
-+		default_layout->set_value(docks_section, DockTabContainer::get_config_key(EditorDock::DOCK_SLOT_MAIN_SCREEN), vformat("%s,%s,%s,%s,%s,%s,%s,%s", _2d_key, _3d_key, script_key, shader_main_key, texture_graph_key, git_key, game_key, asset_lib_key));
-+#else
- 		default_layout->set_value(docks_section, DockTabContainer::get_config_key(EditorDock::DOCK_SLOT_MAIN_SCREEN), vformat("%s,%s,%s,%s,%s", _2d_key, _3d_key, script_key, game_key, asset_lib_key));
-+#endif
- 	}
- 
- 	int hsplits[] = { 0, dock_hsize, -dock_hsize, 0 };
-diff --git a/editor/editor_node.h b/editor/editor_node.h
-index b3e2c06..f953144 100644
---- a/editor/editor_node.h
-+++ b/editor/editor_node.h
-@@ -47,6 +47,7 @@ class AndroidSDKManager;
- #endif
- class AcceptDialog;
- class BoxContainer;
-+class Button;
- class ColorPicker;
- class ConfirmationDialog;
- class Control;
-@@ -305,6 +306,7 @@ private:
- 	void _touch_actions_panel_mode_changed();
- 
- 	Control *vk_spacer = nullptr;
-+	bool hid_bottom_panel = false; // Landscape: the bottom panel was visible when the keyboard opened.
- 	int last_vk_height = -1;
- 	void _screen_orientation_changed(int p_new_orientation);
- #endif
-@@ -343,6 +345,15 @@ private:
- 	EditorTitleBar *title_bar = nullptr;
- 	EditorRunBar *project_run_bar = nullptr;
- 	HBoxContainer *right_menu_hb = nullptr;
-+	Button *toggle_2d_3d_button = nullptr;
-+	Timer *autosave_timer = nullptr;
-+	Button *quick_undo_button = nullptr;
-+	Button *quick_redo_button = nullptr;
-+	Button *quick_save_button = nullptr;
-+	void _silent_save_everything();
-+	void _update_autosave_timer();
-+	void _toggle_2d_3d();
-+	void _update_toggle_2d_3d_button(int p_tab = 0);
- 
- 	// Spacers to center 2D / 3D / Script buttons.
- 	HBoxContainer *left_spacer = nullptr;
-diff --git a/editor/git_client/SCsub b/editor/git_client/SCsub
-new file mode 100644
-index 0000000..b3cff5b
---- /dev/null
-+++ b/editor/git_client/SCsub
-@@ -0,0 +1,6 @@
-+#!/usr/bin/env python
-+from misc.utility.scons_hints import *
-+
-+Import("env")
-+
-+env.add_source_files(env.editor_sources, "*.cpp")
++	// skipped so that no dialog can 
