@@ -7,7 +7,7 @@ name: Build Android Editor (Mobile UI)
 on:
   workflow_dispatch:
   push:
-    branches: [mobile-ui, "update-*"]
+    branches: [master, "update-*"]
 
 # A new push to the same branch cancels the older build of it.
 concurrency:
