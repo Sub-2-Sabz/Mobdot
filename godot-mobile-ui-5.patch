@@ -1,3 +1,669 @@
+diff --git a/editor/settings/editor_settings.cpp b/editor/settings/editor_settings.cpp
+index cc97008..3b472f0 100644
+--- a/editor/settings/editor_settings.cpp
++++ b/editor/settings/editor_settings.cpp
+@@ -567,7 +567,6 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_ENUM, "interface/editor/appearance/show_update_spinner", 0, "Auto (Disabled),Enabled,Disabled")
+ #endif
+ 
+-	_initial_set("interface/editor/display/keep_screen_on", false, true);
+ 	EDITOR_SETTING_USAGE(Variant::INT, PROPERTY_HINT_RANGE, "interface/editor/timers/low_processor_mode_sleep_usec", 6900, "1,100000,1", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_RESTART_IF_CHANGED)
+ 	// Default unfocused usec sleep is for 10 FPS. Allow an unfocused FPS limit
+ 	// as low as 1 FPS for those who really need low power usage (but don't need
+@@ -620,7 +619,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	// Theme
+ 	EDITOR_SETTING_BASIC(Variant::BOOL, PROPERTY_HINT_ENUM, "interface/theme/follow_system_theme", false, "")
+ 	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/style", "Modern", "Modern,Classic")
+-	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/color_preset", "Default", "Default,Breeze Dark,Godot 2,Godot 3,Gray,Light,Solarized (Dark),Solarized (Light),Black (OLED),Custom")
++	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/color_preset", "Default", "Default,Aurora,Breeze Dark,Ember,Forest,Godot 2,Godot 3,Gray,Light,Liquid Glass (Dark),Liquid Glass (Light),Material 3 (Dark),Material 3 (Light),Midnight Moon,Midnight Sun,Ocean,Sakura,Solarized (Dark),Solarized (Light),Black (OLED),Custom")
+ 	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/spacing_preset", "Default", "Compact,Default,Spacious,Custom")
+ 	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_ENUM, "interface/theme/icon_and_font_color", 0, "Auto,Dark,Light")
+ 	EDITOR_SETTING_BASIC(Variant::COLOR, PROPERTY_HINT_NONE, "interface/theme/base_color", Color(0.14, 0.14, 0.14), "")
+@@ -642,7 +641,20 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	bool has_touchscreen_ui = DisplayServer::get_singleton()->is_touchscreen_available();
+ 	bool is_native_touchscreen = has_touchscreen_ui && !OS::get_singleton()->has_feature("xr_editor"); // Disable some touchscreen settings by default for the XR Editor.
+ 
++	_initial_set("interface/editor/display/keep_screen_on", is_native_touchscreen, true);
+ 	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/enable_touch_optimizations", is_native_touchscreen, "")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/show_code_extra_keys", is_native_touchscreen, "")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/pinch_zoom_code", is_native_touchscreen, "")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/show_quick_buttons", is_native_touchscreen, "")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/script_focus_mode", is_native_touchscreen, "")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/script_files_drawer", is_native_touchscreen, "")
++	set_restart_if_changed("interface/touchscreen/show_quick_buttons", true);
++	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "interface/editor/behavior/autosave_minutes", is_native_touchscreen ? 3 : 0, "0,60,1")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/editor/behavior/autosave_when_app_pauses", is_native_touchscreen, "")
++	set_restart_if_changed("interface/touchscreen/show_code_extra_keys", true);
++	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "interface/touchscreen/screen_edge_margin", is_native_touchscreen ? 12 : 0, "0,64,1")
++	set_restart_if_changed("interface/touchscreen/screen_edge_margin", true);
++	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "interface/touchscreen/touch_target_boost", is_native_touchscreen ? 1 : 0, "0,4,1")
+ 	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/enable_long_press_as_right_click", is_native_touchscreen, "")
+ 	set_restart_if_changed("interface/touchscreen/enable_long_press_as_right_click", true);
+ 	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/haptic_on_long_press", is_native_touchscreen, "")
+@@ -813,7 +825,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	_initial_set("text_editor/appearance/gutters/show_info_gutter", true, true);
+ 
+ 	// Appearance: Minimap
+-	_initial_set("text_editor/appearance/minimap/show_minimap", true, true);
++	_initial_set("text_editor/appearance/minimap/show_minimap", !is_native_touchscreen, true);
+ 	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "text_editor/appearance/minimap/minimap_width", 80, "50,250,1")
+ 
+ 	// Appearance: Drag Info Label
+@@ -1003,6 +1015,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	// 3D: Navigation feel
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/orbit_sensitivity", 0.25, "0.01,20,0.001")
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/translation_sensitivity", 1.0, "0.01,20,0.001")
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "editors/3d/navigation/two_finger_drag_pans", is_native_touchscreen, "")
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/orbit_inertia", 0.0, "0,1,0.001")
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/translation_inertia", 0.05, "0,1,0.001")
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/zoom_inertia", 0.05, "0,1,0.001")
+@@ -1030,6 +1043,8 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/view_plane_rotation_gizmo_scale", 1.14, "1.0,2.0,0.01,or_greater");
+ 
+ 	// 2D
++	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "editors/2d/show_touch_joystick", is_native_touchscreen, "")
++	set_restart_if_changed("editors/2d/show_touch_joystick", true);
+ 	_initial_set("editors/2d/grid_color", Color(1.0, 1.0, 1.0, 0.07), true);
+ 	_initial_set("editors/2d/guides_color", Color(0.6, 0.0, 0.8), true);
+ 	_initial_set("editors/2d/smart_snapping_line_color", Color(0.9, 0.1, 0.1), true);
+diff --git a/editor/settings/input_event_configuration_dialog.cpp b/editor/settings/input_event_configuration_dialog.cpp
+index 04f0896..6dd40b3 100644
+--- a/editor/settings/input_event_configuration_dialog.cpp
++++ b/editor/settings/input_event_configuration_dialog.cpp
+@@ -34,6 +34,10 @@
+ #include "core/object/callable_mp.h"
+ #include "editor/editor_string_names.h"
+ #include "editor/settings/event_listener_line_edit.h"
++#include "editor/settings/visual_input_picker.h"
++#include "scene/gui/scroll_container.h"
++#include "scene/gui/tab_container.h"
++#include "servers/display/display_server.h"
+ #include "editor/themes/editor_scale.h"
+ #include "scene/gui/check_box.h"
+ #include "scene/gui/line_edit.h"
+@@ -499,10 +503,16 @@ void InputEventConfigurationDialog::_input_list_item_selected() {
+ 	TreeItem *selected = input_list_tree->get_selected();
+ 
+ 	// Called form _set_event, do not update for a second time.
+-	if (in_tree_update) {
++	if (in_tree_update || !selected) {
+ 		return;
+ 	}
+ 
++	_apply_list_selection(selected);
++}
++
++void InputEventConfigurationDialog::_apply_list_selection(TreeItem *selected) {
++	ERR_FAIL_NULL(selected);
++
+ 	// Invalid tree selection - type only exists on the "category" items, which are not a valid selection.
+ 	if (selected->has_meta("__type")) {
+ 		return;
+@@ -592,6 +602,88 @@ void InputEventConfigurationDialog::_input_list_item_selected() {
+ 	}
+ }
+ 
++void InputEventConfigurationDialog::_visual_input_picked(int p_type, int p_id, int p_value) {
++	// Make sure the item exists in the list: a search filter may have hidden it.
++	if (!input_list_search->get_text().is_empty()) {
++		input_list_search->clear();
++		_update_input_list();
++	}
++
++	InputType wanted;
++	switch (p_type) {
++		case VisualInputPicker::PICK_KEY:
++			wanted = INPUT_KEY;
++			break;
++		case VisualInputPicker::PICK_MOUSE_BUTTON:
++			wanted = INPUT_MOUSE_BUTTON;
++			break;
++		case VisualInputPicker::PICK_JOY_BUTTON:
++			wanted = INPUT_JOY_BUTTON;
++			break;
++		default:
++			wanted = INPUT_JOY_MOTION;
++			break;
++	}
++
++	for (TreeItem *category = input_list_tree->get_root()->get_first_child(); category; category = category->get_next()) {
++		if ((int)category->get_meta("__type", 0) != (int)wanted) {
++			continue;
++		}
++		for (TreeItem *item = category->get_first_child(); item; item = item->get_next()) {
++			bool match = false;
++			switch (wanted) {
++				case INPUT_KEY:
++					match = (int)item->get_meta("__keycode", 0) == p_id;
++					break;
++				case INPUT_MOUSE_BUTTON:
++				case INPUT_JOY_BUTTON:
++					match = (int)item->get_meta("__index", -1) == p_id;
++					break;
++				default:
++					match = (int)item->get_meta("__axis", -1) == p_id && (int)item->get_meta("__value", 0) == p_value;
++					break;
++			}
++			if (match) {
++				// Selecting the item runs _input_list_item_selected(), which builds the event.
++				// Select the item without running the selection handler through the signal, because
++				// the tree may not report the item as selected yet while the signal is emitted.
++				// The handler is called directly with the item instead.
++				input_list_tree->deselect_all(); // Allows picking the same input twice.
++				in_tree_update = true;
++				category->set_collapsed(false);
++				item->select(0);
++				in_tree_update = false;
++				_apply_list_selection(item);
++				return;
++			}
++		}
++	}
++}
++
++void InputEventConfigurationDialog::_open_visual_picker() {
++	// The picker is shown inside this dialog, in place of the full input list, and built on first use.
++	ERR_FAIL_NULL(visual_picker_button);
++	ERR_FAIL_NULL(manual_list_container);
++
++	if (!visual_picker) {
++		visual_picker = memnew(VisualInputPicker);
++		visual_picker->set_picked_callback(callable_mp(this, &InputEventConfigurationDialog::_visual_input_picked));
++		Node *parent = visual_picker_button->get_parent();
++		ERR_FAIL_NULL(parent);
++		parent->add_child(visual_picker);
++		parent->move_child(visual_picker, visual_picker_button->get_index() + 1);
++		visual_picker->set_visible(false);
++	}
++
++	const bool show_picker = !visual_picker->is_visible();
++	if (show_picker) {
++		visual_picker->set_allowed_types(allowed_input_types & INPUT_KEY, allowed_input_types & INPUT_MOUSE_BUTTON, allowed_input_types & (INPUT_JOY_BUTTON | INPUT_JOY_MOTION));
++	}
++	visual_picker->set_visible(show_picker);
++	manual_list_container->set_visible(!show_picker);
++	visual_picker_button->set_text(show_picker ? TTR("Show Full Input List") : TTR("Pick Visually (Keyboard, Mouse, Gamepad)"));
++}
++
+ void InputEventConfigurationDialog::_device_selection_changed(int p_option_button_index) {
+ 	// Subtract 1 as option index 0 corresponds to "All Devices" (value of -1)
+ 	// and option index 1 corresponds to device 0, etc...
+@@ -692,7 +784,7 @@ void InputEventConfigurationDialog::popup_and_configure(const Ref<InputEvent> &p
+ 		set_title(TTR("Event Configuration"));
+ 	}
+ 
+-	popup_centered(Size2(0, 400) * EDSCALE);
++	popup_centered_clamped(Size2i(Size2(0, 400) * EDSCALE), 0.9);
+ }
+ 
+ Ref<InputEvent> InputEventConfigurationDialog::get_event() const {
+@@ -707,10 +799,22 @@ void InputEventConfigurationDialog::set_allowed_input_types(int p_type_masks) {
+ InputEventConfigurationDialog::InputEventConfigurationDialog() {
+ 	allowed_input_types = INPUT_KEY | INPUT_MOUSE_BUTTON | INPUT_JOY_BUTTON | INPUT_JOY_MOTION;
+ 
+-	set_min_size(Size2i(800, 0) * EDSCALE);
++	// Keep the dialog inside the screen on phones.
++	int min_width = (int)(800 * EDSCALE);
++	if (DisplayServer *display_server = DisplayServer::get_singleton()) {
++		min_width = MIN(min_width, (int)(display_server->window_get_size().x * 0.9));
++	}
++	set_min_size(Size2i(min_width, 0));
++
++	// The content scrolls, so the dialog never grows taller than the screen.
++	ScrollContainer *dialog_scroll = memnew(ScrollContainer);
++	dialog_scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_DISABLED);
++	dialog_scroll->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++	add_child(dialog_scroll);
+ 
+ 	VBoxContainer *main_vbox = memnew(VBoxContainer);
+-	add_child(main_vbox);
++	main_vbox->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++	dialog_scroll->add_child(main_vbox);
+ 
+ 	event_as_text = memnew(Label);
+ 	event_as_text->set_focus_mode(Control::FOCUS_ACCESSIBILITY);
+@@ -728,11 +832,18 @@ InputEventConfigurationDialog::InputEventConfigurationDialog() {
+ 
+ 	main_vbox->add_child(memnew(HSeparator));
+ 
++	visual_picker_button = memnew(Button);
++	visual_picker_button->set_text(TTR("Pick Visually (Keyboard, Mouse, Gamepad)"));
++	visual_picker_button->connect(SceneStringName(pressed), callable_mp(this, &InputEventConfigurationDialog::_open_visual_picker));
++	main_vbox->add_child(visual_picker_button);
++
+ 	// List of all input options to manually select from.
+ 	VBoxContainer *manual_vbox = memnew(VBoxContainer);
+ 	manual_vbox->set_name("Manual Selection");
+ 	manual_vbox->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++	manual_vbox->set_custom_minimum_size(Size2(0, 260) * EDSCALE);
+ 	main_vbox->add_child(manual_vbox);
++	manual_list_container = manual_vbox;
+ 
+ 	input_list_search = memnew(LineEdit);
+ 	input_list_search->set_h_size_flags(Control::SIZE_EXPAND_FILL);
+diff --git a/editor/settings/input_event_configuration_dialog.h b/editor/settings/input_event_configuration_dialog.h
+index dd0aa9b..1044c99 100644
+--- a/editor/settings/input_event_configuration_dialog.h
++++ b/editor/settings/input_event_configuration_dialog.h
+@@ -32,13 +32,17 @@
+ 
+ #include "scene/gui/dialogs.h"
+ 
++class Button;
+ class OptionButton;
+ class Tree;
++class TreeItem;
+ class EventListenerLineEdit;
+ class CheckBox;
+ 
+ // Confirmation Dialog used when configuring an input event.
+ // Separate from ActionMapEditor for code cleanliness and separation of responsibilities.
++class VisualInputPicker;
++
+ class InputEventConfigurationDialog : public ConfirmationDialog {
+ 	GDCLASS(InputEventConfigurationDialog, ConfirmationDialog)
+ private:
+@@ -71,6 +75,10 @@ private:
+ 	// List of All Key/Mouse/Joypad input options.
+ 	int allowed_input_types;
+ 	Tree *input_list_tree = nullptr;
++	// Built the first time it is opened, so the editor does not pay for it (or depend on it) at startup.
++	VisualInputPicker *visual_picker = nullptr;
++	Button *visual_picker_button = nullptr;
++	Control *manual_list_container = nullptr;
+ 	LineEdit *input_list_search = nullptr;
+ 
+ 	// Additional Options, shown depending on event selected
+@@ -125,6 +133,9 @@ private:
+ 	void _update_input_list();
+ 	void _input_list_item_activated();
+ 	void _input_list_item_selected();
++	void _visual_input_picked(int p_type, int p_id, int p_value);
++	void _open_visual_picker();
++	void _apply_list_selection(TreeItem *p_selected);
+ 
+ 	void _mod_toggled(bool p_checked, int p_index);
+ 	void _autoremap_command_or_control_toggled(bool p_checked);
+diff --git a/editor/settings/visual_input_picker.cpp b/editor/settings/visual_input_picker.cpp
+new file mode 100644
+index 0000000..3671607
+--- /dev/null
++++ b/editor/settings/visual_input_picker.cpp
+@@ -0,0 +1,374 @@
++/**************************************************************************/
++/*  visual_input_picker.cpp                                               */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "visual_input_picker.h"
++
++#include "core/input/input_enums.h"
++#include "core/object/callable_mp.h"
++#include "core/os/keyboard.h"
++#include "editor/themes/editor_scale.h"
++#include "scene/gui/box_container.h"
++#include "scene/gui/button.h"
++#include "scene/gui/flow_container.h"
++#include "scene/gui/grid_container.h"
++#include "scene/gui/scroll_container.h"
++
++Button *VisualInputPicker::_make_button(const String &p_text, int p_type, int p_id, int p_value, const Size2 &p_min_size) {
++	Button *b = memnew(Button);
++	b->set_text(p_text);
++	b->set_custom_minimum_size(p_min_size * EDSCALE);
++	b->set_clip_text(true);
++	b->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
++	b->connect(SceneStringName(pressed), callable_mp(this, &VisualInputPicker::_picked).bind(p_type, p_id, p_value));
++	if (p_type == PICK_KEY) {
++		keys_on_keyboard_page.insert(p_id);
++	}
++	return b;
++}
++
++Control *VisualInputPicker::_make_spacer(const Size2 &p_min_size) {
++	Control *c = memnew(Control);
++	c->set_custom_minimum_size(p_min_size * EDSCALE);
++	return c;
++}
++
++HBoxContainer *VisualInputPicker::_make_key_row(const Vector<Pair<String, int>> &p_keys, float p_unit) {
++	HBoxContainer *row = memnew(HBoxContainer);
++	row->add_theme_constant_override("separation", 4 * EDSCALE);
++	for (const Pair<String, int> &kv : p_keys) {
++		if (kv.second == -1) {
++			row->add_child(_make_spacer(Size2(p_unit * 0.5, 4)));
++			continue;
++		}
++		// Width follows the label length so wide keys (Backspace, Enter, Space) get more room.
++		const float width = kv.first == "Space" ? p_unit * 5 : MAX(p_unit, 10.0f * kv.first.length() + 16);
++		row->add_child(_make_button(kv.first, PICK_KEY, kv.second, 0, Size2(width, 44)));
++	}
++	return row;
++}
++
++void VisualInputPicker::_picked(int p_type, int p_id, int p_value) {
++	if (picked_callback.is_valid()) {
++		picked_callback.call(p_type, p_id, p_value);
++	}
++}
++
++void VisualInputPicker::_build_keyboard() {
++	ScrollContainer *scroll = memnew(ScrollContainer);
++	scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_AUTO);
++	scroll->set_vertical_scroll_mode(ScrollContainer::SCROLL_MODE_AUTO);
++	_add_page(0, scroll);
++
++	VBoxContainer *rows = memnew(VBoxContainer);
++	rows->add_theme_constant_override("separation", 4 * EDSCALE);
++	scroll->add_child(rows);
++
++	const float u = 44;
++	typedef Vector<Pair<String, int>> Row;
++
++	auto add = [](Row &r, const String &p_label, Key p_key) {
++		r.push_back(Pair<String, int>(p_label, (int)p_key));
++	};
++
++	Row r0;
++	add(r0, "Esc", Key::ESCAPE);
++	r0.push_back(Pair<String, int>("", -1));
++	for (int i = 0; i < 12; i++) {
++		add(r0, "F" + itos(i + 1), (Key)((int)Key::F1 + i));
++	}
++	rows->add_child(_make_key_row(r0, u));
++
++	Row r1;
++	add(r1, "`", Key::QUOTELEFT);
++	for (int i = 1; i <= 9; i++) {
++		add(r1, itos(i), (Key)((int)Key::KEY_0 + i));
++	}
++	add(r1, "0", Key::KEY_0);
++	add(r1, "-", Key::MINUS);
++	add(r1, "=", Key::EQUAL);
++	add(r1, "Backspace", Key::BACKSPACE);
++	rows->add_child(_make_key_row(r1, u));
++
++	Row r2;
++	add(r2, "Tab", Key::TAB);
++	const char *top = "QWERTYUIOP";
++	for (int i = 0; top[i]; i++) {
++		add(r2, String::chr(top[i]), (Key)((int)Key::A + (top[i] - 'A')));
++	}
++	add(r2, "[", Key::BRACKETLEFT);
++	add(r2, "]", Key::BRACKETRIGHT);
++	add(r2, "\\", Key::BACKSLASH);
++	rows->add_child(_make_key_row(r2, u));
++
++	Row r3;
++	add(r3, "Caps", Key::CAPSLOCK);
++	const char *mid = "ASDFGHJKL";
++	for (int i = 0; mid[i]; i++) {
++		add(r3, String::chr(mid[i]), (Key)((int)Key::A + (mid[i] - 'A')));
++	}
++	add(r3, ";", Key::SEMICOLON);
++	add(r3, "'", Key::APOSTROPHE);
++	add(r3, "Enter", Key::ENTER);
++	rows->add_child(_make_key_row(r3, u));
++
++	Row r4;
++	add(r4, "Shift", Key::SHIFT);
++	const char *bot = "ZXCVBNM";
++	for (int i = 0; bot[i]; i++) {
++		add(r4, String::chr(bot[i]), (Key)((int)Key::A + (bot[i] - 'A')));
++	}
++	add(r4, ",", Key::COMMA);
++	add(r4, ".", Key::PERIOD);
++	add(r4, "/", Key::SLASH);
++	rows->add_child(_make_key_row(r4, u));
++
++	Row r5;
++	add(r5, "Ctrl", Key::CTRL);
++	add(r5, "Alt", Key::ALT);
++	add(r5, "Space", Key::SPACE);
++	add(r5, "Left", Key::LEFT);
++	add(r5, "Up", Key::UP);
++	add(r5, "Down", Key::DOWN);
++	add(r5, "Right", Key::RIGHT);
++	rows->add_child(_make_key_row(r5, u));
++
++	Row r6;
++	add(r6, "Ins", Key::INSERT);
++	add(r6, "Del", Key::KEY_DELETE);
++	add(r6, "Home", Key::HOME);
++	add(r6, "End", Key::END);
++	add(r6, "PgUp", Key::PAGEUP);
++	add(r6, "PgDn", Key::PAGEDOWN);
++	rows->add_child(_make_key_row(r6, u));
++}
++
++void VisualInputPicker::_build_more_keys() {
++	ScrollContainer *scroll = memnew(ScrollContainer);
++	scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_DISABLED);
++	_add_page(3, scroll);
++
++	HFlowContainer *flow = memnew(HFlowContainer);
++	flow->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++	flow->add_theme_constant_override("h_separation", 4 * EDSCALE);
++	flow->add_theme_constant_override("v_separation", 4 * EDSCALE);
++	scroll->add_child(flow);
++
++	// Every key Godot knows about that has no button on the keyboard page (keypad, media, browser, function keys 13+, ...).
++	HashSet<int> added;
++	for (int i = 0; i < keycode_get_count(); i++) {
++		const int keycode = keycode_get_value_by_index(i);
++		if (keys_on_keyboard_page.has(keycode) || added.has(keycode)) {
++			continue;
++		}
++		added.insert(keycode);
++		flow->add_child(_make_button(keycode_get_name_by_index(i), PICK_KEY, keycode, 0, Size2(70, 44)));
++	}
++}
++
++void VisualInputPicker::_build_mouse() {
++	GridContainer *grid = memnew(GridContainer);
++	grid->set_columns(3);
++	grid->add_theme_constant_override("h_separation", 6 * EDSCALE);
++	grid->add_theme_constant_override("v_separation", 6 * EDSCALE);
++	_add_page(1, grid);
++
++	struct Entry {
++		const char *label;
++		MouseButton button;
++	};
++	const Entry entries[] = {
++		{ "Left Button", MouseButton::LEFT },
++		{ "Middle Button", MouseButton::MIDDLE },
++		{ "Right Button", MouseButton::RIGHT },
++		{ "Wheel Up", MouseButton::WHEEL_UP },
++		{ "Wheel Down", MouseButton::WHEEL_DOWN },
++		{ "Extra Button 1", MouseButton::MB_XBUTTON1 },
++		{ "Wheel Left", MouseButton::WHEEL_LEFT },
++		{ "Wheel Right", MouseButton::WHEEL_RIGHT },
++		{ "Extra Button 2", MouseButton::MB_XBUTTON2 },
++	};
++	for (const Entry &e : entries) {
++		Button *b = _make_button(e.label, PICK_MOUSE_BUTTON, (int)e.button, 0, Size2(150, 56));
++		b->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++		grid->add_child(b);
++	}
++}
++
++void VisualInputPicker::_build_gamepad() {
++	ScrollContainer *scroll = memnew(ScrollContainer);
++	_add_page(2, scroll);
++
++	VBoxContainer *root = memnew(VBoxContainer);
++	root->add_theme_constant_override("separation", 6 * EDSCALE);
++	scroll->add_child(root);
++
++	const Size2 s(90, 48);
++
++	// Shoulders and triggers.
++	HBoxContainer *top = memnew(HBoxContainer);
++	top->add_child(_make_button("L2", PICK_JOY_AXIS, (int)JoyAxis::TRIGGER_LEFT, 1, s));
++	top->add_child(_make_button("L1", PICK_JOY_BUTTON, (int)JoyButton::LEFT_SHOULDER, 0, s));
++	top->add_child(_make_spacer(Size2(60, 4)));
++	top->add_child(_make_button("Back", PICK_JOY_BUTTON, (int)JoyButton::BACK, 0, s));
++	top->add_child(_make_button("Guide", PICK_JOY_BUTTON, (int)JoyButton::GUIDE, 0, s));
++	top->add_child(_make_button("Start", PICK_JOY_BUTTON, (int)JoyButton::START, 0, s));
++	top->add_child(_make_spacer(Size2(60, 4)));
++	top->add_child(_make_button("R1", PICK_JOY_BUTTON, (int)JoyButton::RIGHT_SHOULDER, 0, s));
++	top->add_child(_make_button("R2", PICK_JOY_AXIS, (int)JoyAxis::TRIGGER_RIGHT, 1, s));
++	root->add_child(top);
++
++	HBoxContainer *middle = memnew(HBoxContainer);
++	middle->add_theme_constant_override("separation", 40 * EDSCALE);
++	root->add_child(middle);
++
++	// D-pad.
++	GridContainer *dpad = memnew(GridContainer);
++	dpad->set_columns(3);
++	dpad->add_child(_make_spacer(s));
++	dpad->add_child(_make_button("Up", PICK_JOY_BUTTON, (int)JoyButton::DPAD_UP, 0, s));
++	dpad->add_child(_make_spacer(s));
++	dpad->add_child(_make_button("Left", PICK_JOY_BUTTON, (int)JoyButton::DPAD_LEFT, 0, s));
++	dpad->add_child(_make_spacer(s));
++	dpad->add_child(_make_button("Right", PICK_JOY_BUTTON, (int)JoyButton::DPAD_RIGHT, 0, s));
++	dpad->add_child(_make_spacer(s));
++	dpad->add_child(_make_button("Down", PICK_JOY_BUTTON, (int)JoyButton::DPAD_DOWN, 0, s));
++	dpad->add_child(_make_spacer(s));
++	middle->add_child(dpad);
++
++	// Face buttons.
++	GridContainer *face = memnew(GridContainer);
++	face->set_columns(3);
++	face->add_child(_make_spacer(s));
++	face->add_child(_make_button("Y", PICK_JOY_BUTTON, (int)JoyButton::Y, 0, s));
++	face->add_child(_make_spacer(s));
++	face->add_child(_make_button("X", PICK_JOY_BUTTON, (int)JoyButton::X, 0, s));
++	face->add_child(_make_spacer(s));
++	face->add_child(_make_button("B", PICK_JOY_BUTTON, (int)JoyButton::B, 0, s));
++	face->add_child(_make_spacer(s));
++	face->add_child(_make_button("A", PICK_JOY_BUTTON, (int)JoyButton::A, 0, s));
++	face->add_child(_make_spacer(s));
++	middle->add_child(face);
++
++	// Less common buttons.
++	HBoxContainer *extra = memnew(HBoxContainer);
++	extra->add_child(_make_button("Misc", PICK_JOY_BUTTON, (int)JoyButton::MISC1, 0, s));
++	extra->add_child(_make_button("Paddle 1", PICK_JOY_BUTTON, (int)JoyButton::PADDLE1, 0, s));
++	extra->add_child(_make_button("Paddle 2", PICK_JOY_BUTTON, (int)JoyButton::PADDLE2, 0, s));
++	extra->add_child(_make_button("Paddle 3", PICK_JOY_BUTTON, (int)JoyButton::PADDLE3, 0, s));
++	extra->add_child(_make_button("Paddle 4", PICK_JOY_BUTTON, (int)JoyButton::PADDLE4, 0, s));
++	extra->add_child(_make_button("Touchpad", PICK_JOY_BUTTON, (int)JoyButton::TOUCHPAD, 0, s));
++	root->add_child(extra);
++
++	// Sticks: press, and the four directions of each axis.
++	struct Stick {
++		const char *name;
++		JoyButton press;
++		JoyAxis x;
++		JoyAxis y;
++	};
++	const Stick sticks[] = {
++		{ "Left Stick", JoyButton::LEFT_STICK, JoyAxis::LEFT_X, JoyAxis::LEFT_Y },
++		{ "Right Stick", JoyButton::RIGHT_STICK, JoyAxis::RIGHT_X, JoyAxis::RIGHT_Y },
++	};
++	for (const Stick &st : sticks) {
++		HBoxContainer *line = memnew(HBoxContainer);
++		line->add_child(_make_button(String(st.name) + " Click", PICK_JOY_BUTTON, (int)st.press, 0, Size2(150, 48)));
++		line->add_child(_make_button("Up", PICK_JOY_AXIS, (int)st.y, -1, s));
++		line->add_child(_make_button("Down", PICK_JOY_AXIS, (int)st.y, 1, s));
++		line->add_child(_make_button("Left", PICK_JOY_AXIS, (int)st.x, -1, s));
++		line->add_child(_make_button("Right", PICK_JOY_AXIS, (int)st.x, 1, s));
++		root->add_child(line);
++	}
++}
++
++void VisualInputPicker::_add_page(int p_index, Control *p_page) {
++	pages[p_index] = p_page;
++	p_page->set_v_size_flags(Control::SIZE_EXPAND_FILL);
++	p_page->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++	p_page->set_custom_minimum_size(Size2(0, 230) * EDSCALE);
++	p_page->set_visible(false);
++	add_child(p_page);
++}
++
++void VisualInputPicker::_show_page(int p_page) {
++	for (int i = 0; i < PAGE_COUNT; i++) {
++		if (pages[i]) {
++			pages[i]->set_visible(i == p_page);
++		}
++		if (tab_buttons[i]) {
++			tab_buttons[i]->set_pressed_no_signal(i == p_page);
++		}
++	}
++}
++
++void VisualInputPicker::set_allowed_types(bool p_keys, bool p_mouse, bool p_gamepad) {
++	page_allowed[0] = p_keys;
++	page_allowed[1] = p_mouse;
++	page_allowed[2] = p_gamepad;
++	page_allowed[3] = p_keys;
++
++	int first_allowed = -1;
++	for (int i = 0; i < PAGE_COUNT; i++) {
++		if (tab_buttons[i]) {
++			tab_buttons[i]->set_visible(page_allowed[i]);
++		}
++		if (page_allowed[i] && first_allowed == -1) {
++			first_allowed = i;
++		}
++	}
++	if (first_allowed != -1) {
++		_show_page(first_allowed);
++	}
++}
++
++VisualInputPicker::VisualInputPicker() {
++	set_v_size_flags(Control::SIZE_EXPAND_FILL);
++
++	HBoxContainer *tabs = memnew(HBoxContainer);
++	add_child(tabs);
++	const char *titles[PAGE_COUNT] = { "Keyboard", "Mouse", "Gamepad", "More Keys" };
++	for (int i = 0; i < PAGE_COUNT; i++) {
++		Button *b = memnew(Button);
++		b->set_text(titles[i]);
++		b->set_toggle_mode(true);
++		b->set_h_size_flags(Control::SIZE_EXPAND_FILL);
++		b->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
++		b->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
++		b->connect(SceneStringName(pressed), callable_mp(this, &VisualInputPicker::_show_page).bind(i));
++		tabs->add_child(b);
++		tab_buttons[i] = b;
++	}
++
++	_build_keyboard();
++	_build_mouse();
++	_build_gamepad();
++	_build_more_keys(); // After the keyboard page, so it only lists the keys that are not there yet.
++	_show_page(0);
++}
 diff --git a/editor/settings/visual_input_picker.h b/editor/settings/visual_input_picker.h
 new file mode 100644
 index 0000000..a561b8f
@@ -1308,704 +1974,3 @@ index 0000000..ddca0f2
 +		singleton = nullptr;
 +	}
 +}
-diff --git a/editor/shader/texture_graph_editor.h b/editor/shader/texture_graph_editor.h
-new file mode 100644
-index 0000000..30d0959
---- /dev/null
-+++ b/editor/shader/texture_graph_editor.h
-@@ -0,0 +1,190 @@
-+/**************************************************************************/
-+/*  texture_graph_editor.h                                                */
-+/**************************************************************************/
-+/*                         This file is part of:                          */
-+/*                             GODOT ENGINE                               */
-+/*                        https://godotengine.org                         */
-+/**************************************************************************/
-+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
-+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
-+/*                                                                        */
-+/* Permission is hereby granted, free of charge, to any person obtaining  */
-+/* a copy of this software and associated documentation files (the        */
-+/* "Software"), to deal in the Software without restriction, including    */
-+/* without limitation the rights to use, copy, modify, merge, publish,    */
-+/* distribute, sublicense, and/or sell copies of the Software, and to     */
-+/* permit persons to whom the Software is furnished to do so, subject to  */
-+/* the following conditions:                                              */
-+/*                                                                        */
-+/* The above copyright notice and this permission notice shall be         */
-+/* included in all copies or substantial portions of the Software.        */
-+/*                                                                        */
-+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
-+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
-+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
-+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
-+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
-+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
-+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
-+/**************************************************************************/
-+
-+#pragma once
-+
-+#include "core/object/ref_counted.h"
-+#include "core/templates/hash_map.h"
-+#include "core/variant/dictionary.h"
-+#include "editor/docks/editor_dock.h"
-+
-+class EditorFileDialog;
-+class GraphEdit;
-+class GraphNode;
-+class Image;
-+class Label;
-+class MenuButton;
-+class OptionButton;
-+class CheckButton;
-+class TextureRect;
-+
-+// A small procedural texture editor: nodes (noise, gradients, shapes, blend, warp...) are connected in a graph
-+// and the result is evaluated on the CPU. The Output node is baked to a PNG, which Godot imports as a texture.
-+// Noise is tileable, so baked textures repeat seamlessly.
-+class TextureGraphEditor : public EditorDock {
-+	GDCLASS(TextureGraphEditor, EditorDock);
-+
-+public:
-+	enum NodeType {
-+		TG_COLOR,
-+		TG_NOISE,
-+		TG_GRADIENT,
-+		TG_CHECKER,
-+		TG_SHAPE,
-+		TG_BLEND,
-+		TG_ADJUST,
-+		TG_COLORIZE,
-+		TG_WARP,
-+		TG_TILE,
-+		TG_NORMAL,
-+		TG_OUTPUT,
-+		TG_MAX,
-+	};
-+
-+private:
-+	enum ParamKind {
-+		PARAM_FLOAT,
-+		PARAM_INT,
-+		PARAM_ENUM,
-+		PARAM_COLOR,
-+	};
-+
-+	enum FileAction {
-+		FILE_BAKE_PNG,
-+		FILE_SAVE_GRAPH,
-+		FILE_OPEN_GRAPH,
-+	};
-+
-+	struct ParamDef {
-+		String name;
-+		int kind = PARAM_FLOAT;
-+		float min = 0.0f;
-+		float max = 1.0f;
-+		float step = 0.01f;
-+		float def = 0.0f;
-+		Color def_color;
-+		String options;
-+	};
-+
-+	struct NodeDef {
-+		String title;
-+		Vector<String> inputs;
-+		Vector<ParamDef> params;
-+	};
-+
-+	struct GNode {
-+		int type = TG_COLOR;
-+		Vector2 pos;
-+		Array params;
-+	};
-+
-+	struct Conn {
-+		int from = 0;
-+		int to = 0;
-+		int port = 0;
-+	};
-+
-+	static TextureGraphEditor *singleton;
-+
-+	Vector<NodeDef> defs;
-+	HashMap<int, GNode> nodes;
-+	HashMap<int, GraphNode *> ui_nodes;
-+	Vector<Conn> conns;
-+	int next_id = 1;
-+	int selected_id = -1;
-+	bool update_queued = false;
-+	FileAction file_action = FILE_BAKE_PNG;
-+
-+	GraphEdit *graph = nullptr;
-+	MenuButton *add_menu = nullptr;
-+	MenuButton *preset_menu = nullptr;
-+	TextureRect *preview_rect = nullptr;
-+	Label *preview_label = nullptr;
-+	Label *status_label = nullptr;
-+	OptionButton *size_option = nullptr;
-+	CheckButton *tiled_check = nullptr;
-+	EditorFileDialog *file_dialog = nullptr;
-+
-+	void _init_defs();
-+	Vector2 _new_node_position() const;
-+	int _add_node(int p_type, const Vector2 &p_pos, const Array &p_params = Array(), int p_id = -1);
-+	void _build_node_ui(int p_id);
-+	void _remove_node(int p_id);
-+	void _clear_graph();
-+	bool _depends_on(int p_node, int p_target, int p_depth = 0) const;
-+	bool _connect_nodes(int p_from, int p_to, int p_port);
-+	void _disconnect_nodes(int p_from, int p_to, int p_port);
-+	int _find_output() const;
-+	String _node_title(int p_id) const;
-+
-+	Color _eval(int p_id, const Vector2 &p_uv, int p_depth) const;
-+	Color _eval_input(int p_id, int p_port, const Vector2 &p_uv, int p_depth, const Color &p_default) const;
-+	Ref<Image> _render(int p_target, int p_size, bool p_tiled) const;
-+
-+	Dictionary _to_dict() const;
-+	bool _from_dict(const Dictionary &p_dict);
-+	String _autosave_path() const;
-+	void _autosave() const;
-+	void _load_preset(int p_preset);
-+
-+	void _graph_changed();
-+	void _update_deferred();
-+	void _update_preview();
-+	void _set_status(const String &p_text);
-+
-+	void _param_number_changed(double p_value, int p_id, int p_param);
-+	void _param_enum_changed(int p_index, int p_id, int p_param);
-+	void _param_color_changed(const Color &p_color, int p_id, int p_param);
-+	void _connection_request(const StringName &p_from, int p_from_port, const StringName &p_to, int p_to_port);
-+	void _disconnection_request(const StringName &p_from, int p_from_port, const StringName &p_to, int p_to_port);
-+	void _delete_nodes_request(const Array &p_nodes);
-+	void _node_selected(Node *p_node);
-+	void _node_deselected(Node *p_node);
-+	void _add_menu_pressed(int p_type);
-+	void _preset_menu_pressed(int p_preset);
-+	void _duplicate_pressed();
-+	void _delete_pressed();
-+	void _clear_pressed();
-+	void _bake_pressed();
-+	void _save_graph_pressed();
-+	void _open_graph_pressed();
-+	void _preview_setting_changed(int p_unused);
-+	void _preview_tiled_toggled(bool p_pressed);
-+	void _file_selected(const String &p_path);
-+
-+protected:
-+	void _notification(int p_what);
-+
-+public:
-+	static TextureGraphEditor *get_singleton() { return singleton; }
-+
-+	TextureGraphEditor();
-+	~TextureGraphEditor();
-+};
-diff --git a/editor/themes/editor_theme_manager.cpp b/editor/themes/editor_theme_manager.cpp
-index 2145e5b..76fcfe5 100644
---- a/editor/themes/editor_theme_manager.cpp
-+++ b/editor/themes/editor_theme_manager.cpp
-@@ -44,6 +44,7 @@
- #include "editor/themes/editor_theme.h"
- #include "editor/themes/theme_classic.h"
- #include "editor/themes/theme_modern.h"
-+#include "scene/resources/dpi_texture.h"
- #include "scene/resources/style_box_flat.h"
- #include "scene/resources/style_box_line.h"
- #include "scene/resources/style_box_texture.h"
-@@ -79,6 +80,7 @@ uint32_t EditorThemeManager::ThemeConfiguration::hash() {
- 	hash = hash_murmur3_one_32(thumb_size, hash);
- 	hash = hash_murmur3_one_32(class_icon_size, hash);
- 	hash = hash_murmur3_one_32((int)enable_touch_optimizations, hash);
-+	hash = hash_murmur3_one_32(touch_target_boost, hash);
- 	hash = hash_murmur3_one_float(gizmo_handle_scale, hash);
- 	hash = hash_murmur3_one_32(inspector_property_height, hash);
- 	hash = hash_murmur3_one_float(subresource_hue_tint, hash);
-@@ -232,6 +234,7 @@ Ref<EditorTheme> EditorThemeManager::_create_base_theme(const Ref<EditorTheme> &
- 
- 	_populate_text_editor_styles(theme, config);
- 	_populate_visual_shader_styles(theme, config);
-+	_populate_touch_graph_styles(theme, config);
- 
- 	OS::get_singleton()->benchmark_end_measure(get_benchmark_key(), "Create Base Theme");
- 	return theme;
-@@ -265,6 +268,7 @@ EditorThemeManager::ThemeConfiguration EditorThemeManager::_create_theme_config(
- 	config.thumb_size = EDITOR_GET("filesystem/file_dialog/thumbnail_size");
- 	config.class_icon_size = 16 * EDSCALE;
- 	config.enable_touch_optimizations = EDITOR_GET("interface/touchscreen/enable_touch_optimizations");
-+	config.touch_target_boost = config.enable_touch_optimizations ? (int)EDITOR_GET("interface/touchscreen/touch_target_boost") : 0;
- 	config.gizmo_handle_scale = EDITOR_GET("interface/touchscreen/scale_gizmo_handles");
- 	config.subresource_hue_tint = EDITOR_GET("docks/property_editor/subresource_hue_tint");
- 	config.dragging_hover_wait_msec = (float)EDITOR_GET("interface/editor/timers/dragging_hover_wait_seconds") * 1000;
-@@ -280,6 +284,14 @@ EditorThemeManager::ThemeConfiguration EditorThemeManager::_create_theme_config(
- 			config.corner_radius = config.default_corner_radius;
- 		}
- 
-+		// Material 3 uses more rounded shapes.
-+		if (config.preset == "Material 3 (Dark)" || config.preset == "Material 3 (Light)") {
-+			config.corner_radius = 12;
-+		}
-+		if (config.preset.begins_with("Liquid Glass") || config.preset.begins_with("Midnight ")) {
-+			config.corner_radius = 16; // Soft, glassy shapes.
-+		}
-+
- 		EditorSettings::get_singleton()->set_initial_value("interface/theme/draw_relationship_lines", config.draw_relationship_lines);
- 		EditorSettings::get_singleton()->set_initial_value("interface/theme/corner_radius", config.corner_radius);
- 
-@@ -349,6 +361,67 @@ EditorThemeManager::ThemeConfiguration EditorThemeManager::_create_theme_config(
- 				preset_base_color = Color(0.9, 0.9, 0.9);
- 				preset_contrast = light_contrast;
- 				preset_icon_saturation = 1;
-+			} else if (config.preset == "Material 3 (Dark)") {
-+				// Material 3 baseline dark scheme: surface #141218, primary #D0BCFF.
-+				preset_accent_color = Color(0.816, 0.737, 1.0);
-+				preset_base_color = Color(0.078, 0.071, 0.094);
-+				preset_contrast = 0.15;
-+				preset_icon_saturation = 1;
-+			} else if (config.preset == "Material 3 (Light)") {
-+				// Material 3 baseline light scheme: surface #FEF7FF, primary #6750A4.
-+				preset_accent_color = Color(0.404, 0.314, 0.643);
-+				preset_base_color = Color(0.996, 0.969, 1.0);
-+				preset_contrast = -0.04;
-+				preset_icon_saturation = 1;
-+			} else if (config.preset == "Aurora") {
-+				preset_accent_color = Color(0.30, 0.90, 0.75);
-+				preset_base_color = Color(0.05, 0.07, 0.15);
-+				preset_contrast = 0.12f;
-+				preset_icon_saturation = 1;
-+			} else if (config.preset == "Ember") {
-+				preset_accent_color = Color(1.0, 0.45, 0.20);
-+				preset_base_color = Color(0.11, 0.09, 0.09);
-+				preset_contrast = 0.12f;
-+				preset_icon_saturation = 1;
-+			} else if (config.preset == "Forest") {
-+				preset_accent_color = Color(0.45, 0.80, 0.45);
-+				preset_base_color = Color(0.07, 0.12, 0.09);
-+				preset_contrast = 0.12f;
-+				preset_icon_saturation = 1;
-+			} else if (config.preset == "Liquid Glass (Dark)") {
-+				preset_accent_color = Color(0.55, 0.80, 1.0);
-+				preset_base_color = Color(0.10, 0.14, 0.22);
-+				preset_contrast = 0.10f;
-+				preset_icon_saturation = 1;
-+				preset_draw_extra_borders = true;
-+			} else if (config.preset == "Liquid Glass (Light)") {
-+				preset_accent_color = Color(0.20, 0.55, 1.0);
-+				preset_base_color = Color(0.90, 0.94, 0.99);
-+				preset_contrast = -0.06f;
-+				preset_icon_saturation = 1;
-+				preset_draw_extra_borders = true;
-+			} else if (config.preset == "Midnight Moon") {
-+				preset_accent_color = Color(0.70, 0.78, 1.0);
-+				preset_base_color = Color(0.03, 0.04, 0.10);
-+				preset_contrast = 0.10f;
-+				preset_icon_saturation = 1;
-+				preset_draw_extra_borders = true;
-+			} else if (config.preset == "Midnight Sun") {
-+				preset_accent_color = Color(1.0, 0.78, 0.30);
-+				preset_base_color = Color(0.09, 0.05, 0.12);
-+				preset_contrast = 0.12f;
-+				preset_icon_saturation = 1;
-+				preset_draw_extra_borders = true;
-+			} else if (config.preset == "Ocean") {
-+				preset_accent_color = Color(0.25, 0.75, 0.95);
-+				preset_base_color = Color(0.04, 0.10, 0.17);
-+				preset_contrast = 0.12f;
-+				preset_icon_saturation = 1;
-+			} else if (config.preset == "Sakura") {
-+				preset_accent_color = Color(0.90, 0.35, 0.55);
-+				preset_base_color = Color(0.99, 0.93, 0.95);
-+				preset_contrast = -0.05f;
-+				preset_icon_saturation = 1;
- 			} else if (config.preset == "Solarized (Dark)") {
- 				preset_accent_color = Color(0.15, 0.55, 0.82);
- 				preset_base_color = Color(0.03, 0.21, 0.26);
-@@ -430,8 +503,10 @@ EditorThemeManager::ThemeConfiguration EditorThemeManager::_create_theme_config(
- 	config.dark_icon_and_font = is_dark_icon_and_font();
- 
- 	config.base_margin = config.base_spacing;
--	config.increased_margin = config.base_spacing + config.extra_spacing * 0.75;
--	config.separation_margin = (config.base_spacing + config.extra_spacing / 2) * EDSCALE;
-+	// The touch target boost enlarges buttons, tabs and list rows without changing the saved spacing settings.
-+	const int effective_extra_spacing = config.extra_spacing + config.touch_target_boost;
-+	config.increased_margin = config.base_spacing + effective_extra_spacing * 0.75;
-+	config.separation_margin = (config.base_spacing + effective_extra_spacing / 2) * EDSCALE;
- 	config.popup_margin = config.base_margin * 2.4 * EDSCALE;
- 	// Make sure content doesn't stick to window decorations; this can be fixed in future with layout changes.
- 	config.window_border_margin = MAX(1, config.base_margin * EDSCALE);
-@@ -680,6 +755,54 @@ void EditorThemeManager::_populate_visual_shader_styles(const Ref<EditorTheme> &
- 	}
- }
- 
-+// Makes graph editors (visual shader, animation tree, ...) easier to use and nicer to look at on touchscreens:
-+// rounder nodes, taller rows and titles, bigger ports and a larger area that accepts a tap on a port.
-+void EditorThemeManager::_populate_touch_graph_styles(const Ref<EditorTheme> &p_theme, ThemeConfiguration &p_config) {
-+	if (!p_config.enable_touch_optimizations) {
-+		return;
-+	}
-+
-+	const int radius = (int)(10 * EDSCALE);
-+	const float title_margin_v = 12 * EDSCALE;
-+	const float title_margin_h = 14 * EDSCALE;
-+
-+	static const char *types[] = { "GraphNode", "GraphElement" };
-+	for (const char *type : types) {
-+		for (const char *name : { "panel", "panel_selected" }) {
-+			Ref<StyleBoxFlat> sb = p_theme->get_stylebox(name, type);
-+			if (sb.is_valid()) {
-+				sb->set_corner_radius_individual(0, 0, radius, radius);
-+			}
-+		}
-+		for (const char *name : { "titlebar", "titlebar_selected" }) {
-+			Ref<StyleBoxFlat> sb = p_theme->get_stylebox(name, type);
-+			if (sb.is_valid()) {
-+				sb->set_corner_radius_individual(radius, radius, 0, 0);
-+				sb->set_content_margin(SIDE_TOP, title_margin_v);
-+				sb->set_content_margin(SIDE_BOTTOM, title_margin_v);
-+				sb->set_content_margin(SIDE_LEFT, title_margin_h);
-+				sb->set_content_margin(SIDE_RIGHT, title_margin_h);
-+			}
-+		}
-+	}
-+
-+	// Taller rows give every port a bigger vertical tap area.
-+	p_theme->set_stylebox("slot", "GraphNode", EditorThemeManager::make_empty_stylebox(14, 7, 14, 7));
-+	p_theme->set_constant("separation", "GraphNode", (int)(3 * EDSCALE));
-+
-+	// Bigger visible ports and a bigger hit zone around them.
-+	Ref<Texture2D> port_icon = p_theme->get_icon("port", "GraphNode");
-+	Ref<DPITexture> port_dpi = port_icon;
-+	if (port_dpi.is_valid()) {
-+		port_dpi->set_size_override(Size2(18, 18));
-+	}
-+	p_theme->set_constant("port_hotzone_inner_extent", "GraphEdit", (int)(24 * EDSCALE));
-+	p_theme->set_constant("port_hotzone_outer_extent", "GraphEdit", (int)(30 * EDSCALE));
-+
-+	// Easier to read node titles.
-+	p_theme->set_font_size("font_size", "GraphNodeTitleLabel", (int)(16 * EDSCALE));
-+}
-+
- void EditorThemeManager::_reset_dirty_flag() {
- 	outdated_cache_dirty = true;
- }
-@@ -720,6 +843,7 @@ bool EditorThemeManager::is_generated_theme_outdated() {
- 				EditorSettings::get_singleton()->check_changed_settings_in_group("interface/editor/fonts") ||
- 				EditorSettings::get_singleton()->check_changed_settings_in_group("interface/editor/appearance/max_sticky_tree_items") ||
- 				EditorSettings::get_singleton()->check_changed_settings_in_group("interface/touchscreen/enable_touch_optimizations") ||
-+				EditorSettings::get_singleton()->check_changed_settings_in_group("interface/touchscreen/touch_target_boost") ||
- 				EditorSettings::get_singleton()->check_changed_settings_in_group("editors/visual_editors") ||
- 				EditorSettings::get_singleton()->check_changed_settings_in_group("text_editor/theme") ||
- 				EditorSettings::get_singleton()->check_changed_settings_in_group("text_editor/help/help") ||
-diff --git a/editor/themes/editor_theme_manager.h b/editor/themes/editor_theme_manager.h
-index c680da1..3d0e071 100644
---- a/editor/themes/editor_theme_manager.h
-+++ b/editor/themes/editor_theme_manager.h
-@@ -76,6 +76,7 @@ public:
- 		int thumb_size = 16;
- 		int class_icon_size = 16;
- 		bool enable_touch_optimizations = false;
-+		int touch_target_boost = 0;
- 		float gizmo_handle_scale = 1.0;
- 		int inspector_property_height = 28;
- 		float subresource_hue_tint = 0.0;
-@@ -216,6 +217,7 @@ private:
- 
- 	static void _populate_text_editor_styles(const Ref<EditorTheme> &p_theme, ThemeConfiguration &p_config);
- 	static void _populate_visual_shader_styles(const Ref<EditorTheme> &p_theme, ThemeConfiguration &p_config);
-+	static void _populate_touch_graph_styles(const Ref<EditorTheme> &p_theme, ThemeConfiguration &p_config);
- 
- 	static void _reset_dirty_flag();
- 
-diff --git a/modules/visual_shader/editor/visual_shader_editor_plugin.cpp b/modules/visual_shader/editor/visual_shader_editor_plugin.cpp
-index 364ec06..cbfbdd1 100644
---- a/modules/visual_shader/editor/visual_shader_editor_plugin.cpp
-+++ b/modules/visual_shader/editor/visual_shader_editor_plugin.cpp
-@@ -7343,7 +7343,217 @@ void VisualShaderEditor::_varying_unselected() {
- 	add_varying_dialog->get_ok_button()->set_disabled(true);
- }
- 
-+void VisualShaderEditor::_add_node_group(const Vector<Ref<VisualShaderNode>> &p_nodes, const Vector<Vector2> &p_positions, const Vector<Vector4i> &p_connections) {
-+	VisualShader::Type type = get_current_shader_type();
-+	EditorUndoRedoManager *undo_redo = EditorUndoRedoManager::get_singleton();
-+
-+	// Place the group around the middle of the visible area, like single nodes are.
-+	Point2 origin = graph->get_scroll_offset() + graph->get_size() * 0.5;
-+	origin /= EDSCALE;
-+	origin /= graph->get_zoom();
-+	origin /= cached_theme_base_scale;
-+	origin -= Vector2(150, 100);
-+
-+	const int base_id = edited_shader_graph->get_valid_node_id();
-+	_vs_create_action(TTR("Add Starter Nodes"));
-+
-+	for (int i = 0; i < p_nodes.size(); i++) {
-+		const int id = base_id + i;
-+		const Vector2 position = origin + p_positions[i];
-+		if (visual_shader.is_valid() && group_edit_stack.is_empty()) {
-+			undo_redo->add_do_method(visual_shader.ptr(), "add_node", type, p_nodes[i], position, id);
-+			undo_redo->add_undo_method(visual_shader.ptr(), "remove_node", type, id);
-+		} else {
-+			undo_redo->add_do_method(edited_shader_graph.ptr(), "add_node", p_nodes[i], position, id);
-+			undo_redo->add_undo_method(edited_shader_graph.ptr(), "remove_node", id);
-+		}
-+		undo_redo->add_do_method(graph_plugin.ptr(), "add_node", (int)type, id, false, true);
-+		undo_redo->add_undo_method(graph_plugin.ptr(), "remove_node", (int)type, id, false);
-+	}
-+
-+	// Connection: x = from node index, y = from port, z = to node index, w = to port.
-+	for (const Vector4i &c : p_connections) {
-+		const int from = base_id + c.x;
-+		const int to = base_id + c.z;
-+		undo_redo->add_do_method(edited_shader_graph.ptr(), "connect_nodes", from, c.y, to, c.w);
-+		undo_redo->add_undo_method(edited_shader_graph.ptr(), "disconnect_nodes", from, c.y, to, c.w);
-+		undo_redo->add_do_method(graph_plugin.ptr(), "connect_nodes", (int)type, from, c.y, to, c.w);
-+		undo_redo->add_undo_method(graph_plugin.ptr(), "disconnect_nodes", (int)type, from, c.y, to, c.w);
-+	}
-+	for (int i = 0; i < p_nodes.size(); i++) {
-+		undo_redo->add_do_method(graph_plugin.ptr(), "update_node", (int)type, base_id + i);
-+	}
-+	undo_redo->commit_action();
-+}
-+
-+void VisualShaderEditor::_add_preset(int p_preset) {
-+	if (visual_shader.is_null() || get_current_shader_type() != VisualShader::TYPE_FRAGMENT) {
-+		EditorNode::get_singleton()->show_warning(TTR("Starter nodes work in the Fragment tab of a visual shader. Switch to Fragment and try again."));
-+		return;
-+	}
-+	if (p_preset == 4 && visual_shader->get_mode() != Shader::MODE_SPATIAL) {
-+		EditorNode::get_singleton()->show_warning(TTR("Fresnel Glow needs a 3D (Spatial) shader."));
-+		return;
-+	}
-+
-+	Vector<Ref<VisualShaderNode>> nodes;
-+	Vector<Vector2> positions;
-+	Vector<Vector4i> conns;
-+
-+	auto add_input = [&](const String &p_name, const Vector2 &p_pos) {
-+		Ref<VisualShaderNodeInput> n;
-+		n.instantiate();
-+		n->set_input_name(p_name);
-+		nodes.push_back(n);
-+		positions.push_back(p_pos);
-+	};
-+	auto add_float = [&](float p_value, const Vector2 &p_pos) {
-+		Ref<VisualShaderNodeFloatConstant> n;
-+		n.instantiate();
-+		n->set_constant(p_value);
-+		nodes.push_back(n);
-+		positions.push_back(p_pos);
-+	};
-+	// Inputs are listed as "type name" pairs, outputs the same. Types: f float, v2 vec2, v3 vec3.
-+	auto add_expression = [&](const Vector<String> &p_inputs, const Vector<String> &p_outputs, const String &p_code, const Vector2 &p_pos) {
-+		auto port_type = [](const String &p_type) {
-+			if (p_type == "v2") {
-+				return (int)VisualShaderNode::PORT_TYPE_VECTOR_2D;
-+			}
-+			if (p_type == "v3") {
-+				return (int)VisualShaderNode::PORT_TYPE_VECTOR_3D;
-+			}
-+			return (int)VisualShaderNode::PORT_TYPE_SCALAR;
-+		};
-+		Ref<VisualShaderNodeExpression> n;
-+		n.instantiate();
-+		for (int i = 0; i < p_inputs.size(); i++) {
-+			const Vector<String> parts = p_inputs[i].split(" ");
-+			n->add_input_port(i, port_type(parts[0]), parts[1]);
-+		}
-+		for (int i = 0; i < p_outputs.size(); i++) {
-+			const Vector<String> parts = p_outputs[i].split(" ");
-+			n->add_output_port(i, port_type(parts[0]), parts[1]);
-+		}
-+		n->set_expression("{\n" + p_code + "\n}");
-+		n->set_size(Size2(300, 200));
-+		nodes.push_back(n);
-+		positions.push_back(p_pos);
-+	};
-+
-+	// The value noise used by the noise presets. It repeats the same lines for 5 octaves.
-+	const String fbm_code =
-+			"float amp = 0.5;\n"
-+			"float freq = scale;\n"
-+			"float total = 0.0;\n"
-+			"for (int i = 0; i < 5; i++) {\n"
-+			"	vec2 p = uv * freq;\n"
-+			"	vec2 ip = floor(p);\n"
-+			"	vec2 fp = fract(p);\n"
-+			"	fp = fp * fp * (3.0 - 2.0 * fp);\n"
-+			"	float a = fract(sin(dot(ip, vec2(127.1, 311.7))) * 43758.5453);\n"
-+			"	float b = fract(sin(dot(ip + vec2(1.0, 0.0), vec2(127.1, 311.7))) * 43758.5453);\n"
-+			"	float c = fract(sin(dot(ip + vec2(0.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);\n"
-+			"	float d = fract(sin(dot(ip + vec2(1.0, 1.0), vec2(127.1, 311.7))) * 43758.5453);\n"
-+			"	total += mix(mix(a, b, fp.x), mix(c, d, fp.x), fp.y) * amp;\n"
-+			"	freq *= 2.0;\n"
-+			"	amp *= 0.5;\n"
-+			"}\n"
-+			"noise = total;";
-+
-+	switch (p_preset) {
-+		case 0: { // Fractal noise: 0 uv, 1 scale, 2 expression.
-+			add_input("uv", Vector2(0, 0));
-+			add_float(4.0f, Vector2(0, 120));
-+			add_expression({ "v2 uv", "f scale" }, { "f noise" }, fbm_code, Vector2(260, 0));
-+			conns.push_back(Vector4i(0, 0, 2, 0));
-+			conns.push_back(Vector4i(1, 0, 2, 1));
-+		} break;
-+		case 1: { // Cells: 0 uv, 1 scale, 2 expression.
-+			add_input("uv", Vector2(0, 0));
-+			add_float(5.0f, Vector2(0, 120));
-+			add_expression({ "v2 uv", "f scale" }, { "f cells", "f edge" },
-+					"vec2 p = uv * scale;\n"
-+					"vec2 ip = floor(p);\n"
-+					"vec2 fp = fract(p);\n"
-+					"float best = 8.0;\n"
-+					"float second = 8.0;\n"
-+					"for (int y = -1; y <= 1; y++) {\n"
-+					"	for (int x = -1; x <= 1; x++) {\n"
-+					"		vec2 cell = vec2(float(x), float(y));\n"
-+					"		vec2 h = fract(sin(vec2(dot(ip + cell, vec2(127.1, 311.7)), dot(ip + cell, vec2(269.5, 183.3)))) * 43758.5453);\n"
-+					"		float d = length(cell + h - fp);\n"
-+					"		if (d < best) {\n"
-+					"			second = best;\n"
-+					"			best = d;\n"
-+					"		} else if (d < second) {\n"
-+					"			second = d;\n"
-+					"		}\n"
-+					"	}\n"
-+					"}\n"
-+					"cells = best;\n"
-+					"edge = smoothstep(0.0, 0.08, second - best);",
-+					Vector2(260, 0));
-+			conns.push_back(Vector4i(0, 0, 2, 0));
-+			conns.push_back(Vector4i(1, 0, 2, 1));
-+		} break;
-+		case 2: { // Scrolling UV: 0 uv, 1 time, 2 speed x, 3 speed y, 4 expression.
-+			add_input("uv", Vector2(0, 0));
-+			add_input("time", Vector2(0, 100));
-+			add_float(0.1f, Vector2(0, 200));
-+			add_float(0.05f, Vector2(0, 300));
-+			add_expression({ "v2 uv", "f time", "f speed_x", "f speed_y" }, { "v2 flow_uv" },
-+					"flow_uv = uv + vec2(speed_x, speed_y) * time;", Vector2(260, 0));
-+			conns.push_back(Vector4i(0, 0, 4, 0));
-+			conns.push_back(Vector4i(1, 0, 4, 1));
-+			conns.push_back(Vector4i(2, 0, 4, 2));
-+			conns.push_back(Vector4i(3, 0, 4, 3));
-+		} break;
-+		case 3: { // Pulse: 0 time, 1 speed, 2 expression.
-+			add_input("time", Vector2(0, 0));
-+			add_float(2.0f, Vector2(0, 100));
-+			add_expression({ "f time", "f speed" }, { "f pulse" }, "pulse = 0.5 + 0.5 * sin(time * speed);", Vector2(260, 0));
-+			conns.push_back(Vector4i(0, 0, 2, 0));
-+			conns.push_back(Vector4i(1, 0, 2, 1));
-+		} break;
-+		case 4: { // Fresnel glow: 0 normal, 1 view, 2 power, 3 expression.
-+			add_input("normal", Vector2(0, 0));
-+			add_input("view", Vector2(0, 100));
-+			add_float(3.0f, Vector2(0, 200));
-+			add_expression({ "v3 nrm", "v3 view_dir", "f power" }, { "f fresnel" },
-+					"fresnel = pow(1.0 - clamp(dot(normalize(nrm), normalize(view_dir)), 0.0, 1.0), power);", Vector2(260, 0));
-+			conns.push_back(Vector4i(0, 0, 3, 0));
-+			conns.push_back(Vector4i(1, 0, 3, 1));
-+			conns.push_back(Vector4i(2, 0, 3, 2));
-+		} break;
-+		case 5: { // Dissolve: 0 uv, 1 scale, 2 noise, 3 threshold, 4 edge width, 5 dissolve.
-+			add_input("uv", Vector2(0, 0));
-+			add_float(5.0f, Vector2(0, 120));
-+			add_expression({ "v2 uv", "f scale" }, { "f noise" }, fbm_code, Vector2(260, 0));
-+			add_float(0.5f, Vector2(260, 260));
-+			add_float(0.06f, Vector2(260, 360));
-+			add_expression({ "f noise", "f threshold", "f edge_width" }, { "f alpha", "f edge" },
-+					"alpha = step(threshold, noise);\n"
-+					"edge = alpha * (1.0 - step(threshold + edge_width, noise));",
-+					Vector2(620, 0));
-+			conns.push_back(Vector4i(0, 0, 2, 0));
-+			conns.push_back(Vector4i(1, 0, 2, 1));
-+			conns.push_back(Vector4i(2, 0, 5, 0));
-+			conns.push_back(Vector4i(3, 0, 5, 1));
-+			conns.push_back(Vector4i(4, 0, 5, 2));
-+		} break;
-+		default:
-+			return;
-+	}
-+
-+	_add_node_group(nodes, positions, conns);
-+}
-+
- void VisualShaderEditor::_tools_menu_option(int p_idx) {
-+	if (p_idx >= PRESET_BASE) {
-+		_add_preset(p_idx - PRESET_BASE);
-+		return;
-+	}
- 	TreeItem *category = members->get_root()->get_first_child();
- 
- 	switch (p_idx) {
-@@ -8181,6 +8391,13 @@ VisualShaderEditor::VisualShaderEditor() {
- 	tools->get_popup()->connect(SceneStringName(id_pressed), callable_mp(this, &VisualShaderEditor::_tools_menu_option));
- 	tools->get_popup()->add_item(TTR("Expand All"), EXPAND_ALL);
- 	tools->get_popup()->add_item(TTR("Collapse All"), COLLAPSE_ALL);
-+	tools->get_popup()->add_separator(TTR("Add Starter Nodes"));
-+	tools->get_popup()->add_item(TTR("Fractal Noise (FBM)"), PRESET_BASE + 0);
-+	tools->get_popup()->add_item(TTR("Cells (Voronoi)"), PRESET_BASE + 1);
-+	tools->get_popup()->add_item(TTR("Scrolling UV (Flow)"), PRESET_BASE + 2);
-+	tools->get_popup()->add_item(TTR("Pulse (Time Wave)"), PRESET_BASE + 3);
-+	tools->get_popup()->add_item(TTR("Fresnel Glow (3D)"), PRESET_BASE + 4);
-+	tools->get_popup()->add_item(TTR("Noise Dissolve with Edge"), PRESET_BASE + 5);
- 
- 	members = memnew(Tree);
- 	node_filter->set_forward_control(members);
-diff --git a/modules/visual_shader/editor/visual_shader_editor_plugin.h b/modules/visual_shader/editor/visual_shader_editor_plugin.h
-index c17802f..fa7ab68 100644
---- a/modules/visual_shader/editor/visual_shader_editor_plugin.h
-+++ b/modules/visual_shader/editor/visual_shader_editor_plugin.h
-@@ -401,7 +401,8 @@ class VisualShaderEditor : public ScriptEditorBase {
- 
- 	enum ToolsMenuOptions {
- 		EXPAND_ALL,
--		COLLAPSE_ALL
-+		COLLAPSE_ALL,
-+		PRESET_BASE = 100, // Preset i has the id PRESET_BASE + i.
- 	};
- 
- 	enum PreviewToolsMenuOptions {
-@@ -455,6 +456,9 @@ class VisualShaderEditor : public ScriptEditorBase {
- 	void _select_shader_type(VisualShader::Type p_type);
- 
- 	void _tools_menu_option(int p_idx);
-+	// Starter library: adds a small group of connected nodes (noise, flow, glow...) in one undo step.
-+	void _add_node_group(const Vector<Ref<VisualShaderNode>> &p_nodes, const Vector<Vector2> &p_positions, const Vector<Vector4i> &p_connections);
-+	void _add_preset(int p_preset);
- 	void _show_members_dialog(bool at_mouse_pos, VisualShaderNode::PortType p_input_port_type = VisualShaderNode::PORT_TYPE_MAX, VisualShaderNode::PortType p_output_port_type = VisualShaderNode::PORT_TYPE_MAX);
- 
- 	void _varying_menu_id_pressed(int p_idx);
-diff --git a/platform/android/java/editor/src/main/java/org/godotengine/editor/BaseGodotEditor.kt b/platform/android/java/editor/src/main/java/org/godotengine/editor/BaseGodotEditor.kt
-index 1b495fd..3beb6d7 100644
---- a/platform/android/java/editor/src/main/java/org/godotengine/editor/BaseGodotEditor.kt
-+++ b/platform/android/java/editor/src/main/java/org/godotengine/editor/BaseGodotEditor.kt
-@@ -596,7 +596,9 @@ abstract class BaseGodotEditor : GodotActivity(), GameMenuFragment.GameMenuListe
- 		val editorWindowInfo = getEditorWindowInfo()
- 		if (editorWindowInfo == EDITOR_MAIN_INFO || isRunGameInfo(editorWindowInfo)) {
- 			godot?.apply {
--				enableImmersiveMode(isInImmersiveMode(), true)
-+				// The editor is always immersive: the status bar and the navigation bar stay hidden until the
-+				// user swipes from the screen edge. The game window keeps its own project setting.
-+				enableImmersiveMode(if (editorWindowInfo == EDITOR_MAIN_INFO) true else isInImmersiveMode(), true)
- 				enableEdgeToEdge(isInEdgeToEdgeMode(), true)
- 				setSystemBarsAppearance()
- 			}
-@@ -612,6 +614,14 @@ abstract class BaseGodotEditor : GodotActivity(), GameMenuFragment.GameMenuListe
- 		}
- 	}
- 
-+	override fun onWindowFocusChanged(hasFocus: Boolean) {
-+		super.onWindowFocusChanged(hasFocus)
-+		if (hasFocus) {
-+			// System bars come back after dialogs, permission prompts and app switching. Hide them again.
-+			updateWindowAppearance()
-+		}
-+	}
-+
- 	override fun onResume() {
- 		super.onResume()
- 		updateWindowAppearance()

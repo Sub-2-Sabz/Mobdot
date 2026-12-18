@@ -837,6 +837,530 @@ index 0000000..1866150
 +public:
 +	CodeEditorExtraKeys(CodeEdit *p_text_editor);
 +};
+diff --git a/editor/project_manager/project_dialog.cpp b/editor/project_manager/project_dialog.cpp
+index 2c2d70e..249da9b 100644
+--- a/editor/project_manager/project_dialog.cpp
++++ b/editor/project_manager/project_dialog.cpp
+@@ -42,6 +42,7 @@
+ #include "editor/settings/editor_settings.h"
+ #include "editor/themes/editor_icons.h"
+ #include "editor/themes/editor_scale.h"
++#include "editor/project_manager/rust_scaffold.h"
+ #include "editor/version_control/editor_vcs_interface.h"
+ #include "scene/gui/check_box.h"
+ #include "scene/gui/check_button.h"
+@@ -618,6 +619,13 @@ void ProjectDialog::ok_pressed() {
+ 		}
+ 		fa_icon->store_string(get_default_project_icon());
+ 
++		if (language_selection && language_selection->get_selected() == 1) {
++			const String rust_error = RustScaffold::create(path, project_name->get_text().strip_edges());
++			if (!rust_error.is_empty()) {
++				ERR_PRINT(rust_error);
++			}
++		}
++
+ 		EditorVCSInterface::create_vcs_metadata_files(EditorVCSInterface::VCSMetadata(vcs_metadata_selection->get_selected()), path);
+ 
+ 		// Ensures external editors and IDEs use UTF-8 encoding.
+@@ -1216,6 +1224,16 @@ ProjectDialog::ProjectDialog() {
+ 	vcs_metadata_selection->select((int)EditorVCSInterface::VCSMetadata::GIT);
+ 	vcs_metadata_selection->set_accessibility_name(TTRC("Version Control Metadata:"));
+ 	default_files_container->add_child(vcs_metadata_selection);
++	l = memnew(Label);
++	l->set_text(TTRC("Language:"));
++	default_files_container->add_child(l);
++	language_selection = memnew(OptionButton);
++	language_selection->set_custom_minimum_size(Size2(100, 20));
++	language_selection->add_item(TTRC("GDScript"), 0);
++	language_selection->add_item(TTRC("Rust (godot-rust)"), 1);
++	language_selection->select(0);
++	language_selection->set_accessibility_name(TTRC("Language:"));
++	default_files_container->add_child(language_selection);
+ 	Control *spacer = memnew(Control);
+ 	spacer->set_h_size_flags(Control::SIZE_EXPAND_FILL);
+ 	default_files_container->add_child(spacer);
+diff --git a/editor/project_manager/project_dialog.h b/editor/project_manager/project_dialog.h
+index bad5570..70bd3a5 100644
+--- a/editor/project_manager/project_dialog.h
++++ b/editor/project_manager/project_dialog.h
+@@ -97,6 +97,7 @@ private:
+ 	TextureRect *install_status_rect = nullptr;
+ 
+ 	OptionButton *vcs_metadata_selection = nullptr;
++	OptionButton *language_selection = nullptr;
+ 
+ 	CheckBox *edit_check_box = nullptr;
+ 
+diff --git a/editor/project_manager/rust_scaffold.cpp b/editor/project_manager/rust_scaffold.cpp
+new file mode 100644
+index 0000000..0e45aaf
+--- /dev/null
++++ b/editor/project_manager/rust_scaffold.cpp
+@@ -0,0 +1,232 @@
++/**************************************************************************/
++/*  rust_scaffold.cpp                                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "rust_scaffold.h"
++
++#include "core/io/dir_access.h"
++#include "core/io/file_access.h"
++
++static const char *RUST_CARGO_TOML = R"GDX([package]
++name = "@LIB@"
++version = "0.1.0"
++edition = "2021"
++
++[lib]
++crate-type = ["cdylib"]
++
++[dependencies]
++godot = "0.5"
++
++[profile.release]
++opt-level = "z"
++lto = true
++strip = true
++)GDX";
++
++static const char *RUST_GDEXTENSION = R"GDX([configuration]
++entry_symbol = "gdext_rust_init"
++compatibility_minimum = "4.4"
++reloadable = false
++
++[libraries]
++; The GitHub workflow builds this library and puts it in the bin folder.
++android.debug.arm64 = "res://bin/lib@LIB@.so"
++android.release.arm64 = "res://bin/lib@LIB@.so"
++)GDX";
++
++static const char *RUST_LIB_RS = R"GDX(use godot::classes::{INode3D, Node3D};
++use godot::prelude::*;
++
++struct Extension;
++
++#[gdextension]
++unsafe impl ExtensionLibrary for Extension {}
++
++/// Example node: it spins around the Y axis. Add it to a scene from the "Create Node" dialog.
++/// Copy this struct and the two impl blocks to add more classes.
++#[derive(GodotClass)]
++#[class(base = Node3D)]
++struct @CLS@ {
++    /// Degrees per second, editable in the inspector.
++    #[export]
++    speed: f64,
++    base: Base<Node3D>,
++}
++
++#[godot_api]
++impl INode3D for @CLS@ {
++    fn init(base: Base<Node3D>) -> Self {
++        Self { speed: 90.0, base }
++    }
++
++    fn process(&mut self, delta: f64) {
++        let radians = (self.speed * delta).to_radians() as f32;
++        self.base_mut().rotate_y(radians);
++    }
++}
++
++#[godot_api]
++impl @CLS@ {
++    /// Callable from GDScript: `$@CLS@.hello("you")`.
++    #[func]
++    fn hello(&self, name: GString) -> GString {
++        format!("Hello from Rust, {name}!").into()
++    }
++}
++)GDX";
++
++static const char *RUST_WORKFLOW = R"GDX(name: Build Rust (Android)
++
++# Builds the Rust library and commits it to bin/. In the editor, use the Git client's Pull to get it.
++on:
++  workflow_dispatch:
++  push:
++    paths-ignore:
++      - "bin/**"
++      - "**.md"
++
++permissions:
++  contents: write
++
++jobs:
++  android:
++    runs-on: ubuntu-24.04
++    steps:
++      - uses: actions/checkout@v4
++
++      - uses: dtolnay/rust-toolchain@stable
++        with:
++          targets: aarch64-linux-android
++
++      - uses: Swatinem/rust-cache@v2
++        with:
++          workspaces: rust
++
++      - name: Build for Android (arm64)
++        working-directory: rust
++        run: |
++          NDK_BIN="$ANDROID_NDK_LATEST_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
++          export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$NDK_BIN/aarch64-linux-android24-clang"
++          export CC_aarch64_linux_android="$NDK_BIN/aarch64-linux-android24-clang"
++          export AR_aarch64_linux_android="$NDK_BIN/llvm-ar"
++          cargo build --release --target aarch64-linux-android
++
++      - name: Collect the library
++        run: |
++          mkdir -p bin
++          cp rust/target/aarch64-linux-android/release/lib@LIB@.so bin/lib@LIB@.so
++
++      - uses: actions/upload-artifact@v4
++        with:
++          name: rust-android-library
++          path: bin/lib@LIB@.so
++
++      - name: Commit the library
++        run: |
++          git config user.name "github-actions[bot]"
++          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
++          git add -f bin/lib@LIB@.so
++          git commit -m "Build Rust library" || exit 0
++          git pull --rebase
++          git push
++)GDX";
++
++static const char *RUST_README = R"GDX(# Rust project
++
++This project uses Rust (godot-rust) for native code.
++
++1. Push the project to GitHub with the Git client. The "Build Rust (Android)" workflow builds the library
++   (a few minutes the first time) and commits it to `bin/`.
++2. Pull in the Git client to get `bin/lib@LIB@.so`, then reopen the project. Until the first build is
++   pulled, Godot prints a "library not found" message. That is expected.
++3. Add the `@CLS@` node to a scene.
++
++Edit `rust/src/lib.rs`, push, pull the new library, reopen the project. Reopening is needed because
++Android does not reload native libraries while the editor runs.
++)GDX";
++
++static const char *RUST_GITIGNORE_EXTRA = "\n# Rust build output\nrust/target/\n";
++
++String RustScaffold::make_identifier(const String &p_name) {
++	String out;
++	for (int i = 0; i < p_name.length(); i++) {
++		const char32_t c = p_name[i];
++		if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
++			out += String::chr(c);
++		} else if (!out.is_empty() && !out.ends_with("_")) {
++			out += "_";
++		}
++	}
++	out = out.trim_suffix("_").to_lower();
++	if (out.is_empty() || (out[0] >= '0' && out[0] <= '9')) {
++		out = "game_" + out;
++	}
++	return out.trim_suffix("_");
++}
++
++static String _fill(const char *p_template, const String &p_lib, const String &p_cls) {
++	return String::utf8(p_template).replace("@LIB@", p_lib).replace("@CLS@", p_cls);
++}
++
++static bool _write(const String &p_path, const String &p_text, bool p_append = false) {
++	Ref<FileAccess> f = FileAccess::open(p_path, p_append && FileAccess::exists(p_path) ? FileAccess::READ_WRITE : FileAccess::WRITE);
++	if (f.is_null()) {
++		return false;
++	}
++	if (p_append) {
++		f->seek_end();
++	}
++	f->store_string(p_text);
++	return true;
++}
++
++String RustScaffold::create(const String &p_project_path, const String &p_project_name) {
++	const String lib = make_identifier(p_project_name);
++	String cls;
++	for (const String &part : lib.split("_", false)) {
++		cls += part.capitalize().replace(" ", "");
++	}
++	cls = "Rust" + cls;
++
++	Ref<DirAccess> da = DirAccess::create_for_path(p_project_path);
++	if (da.is_null() || da->make_dir_recursive(p_project_path.path_join("rust/src")) != OK || da->make_dir_recursive(p_project_path.path_join("bin")) != OK || da->make_dir_recursive(p_project_path.path_join(".github/workflows")) != OK) {
++		return "Couldn't create the Rust project folders.";
++	}
++
++	bool ok = true;
++	ok &= _write(p_project_path.path_join("rust/Cargo.toml"), _fill(RUST_CARGO_TOML, lib, cls));
++	ok &= _write(p_project_path.path_join("rust/src/lib.rs"), _fill(RUST_LIB_RS, lib, cls));
++	ok &= _write(p_project_path.path_join("rust/.gdignore"), ""); // Godot must not scan the Rust sources or build output.
++	ok &= _write(p_project_path.path_join(lib + ".gdextension"), _fill(RUST_GDEXTENSION, lib, cls));
++	ok &= _write(p_project_path.path_join(".github/workflows/build-rust.yml"), _fill(RUST_WORKFLOW, lib, cls));
++	ok &= _write(p_project_path.path_join("RUST_README.md"), _fill(RUST_README, lib, cls));
++	_write(p_project_path.path_join(".gitignore"), RUST_GITIGNORE_EXTRA, true);
++	return ok ? String() : String("Couldn't write some Rust project files.");
++}
+diff --git a/editor/project_manager/rust_scaffold.h b/editor/project_manager/rust_scaffold.h
+new file mode 100644
+index 0000000..d62bf80
+--- /dev/null
++++ b/editor/project_manager/rust_scaffold.h
+@@ -0,0 +1,45 @@
++/**************************************************************************/
++/*  rust_scaffold.h                                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "core/string/ustring.h"
++
++// Writes a ready-to-build Rust (godot-rust / gdext) extension into a new project: a Cargo crate, the
++// .gdextension file and a GitHub Actions workflow that builds the Android library and commits it back to
++// the repository, so pulling in the editor's Git client delivers the finished library.
++// Reusable: call RustScaffold::create() for any folder.
++class RustScaffold {
++public:
++	// Turns a project name into a valid crate / library identifier (lowercase, underscores).
++	static String make_identifier(const String &p_name);
++	// Creates all files under p_project_path. Returns an error message, or an empty string on success.
++	static String create(const String &p_project_path, const String &p_project_name);
++};
+diff --git a/editor/rust_build/SCsub b/editor/rust_build/SCsub
+new file mode 100644
+index 0000000..b3cff5b
+--- /dev/null
++++ b/editor/rust_build/SCsub
+@@ -0,0 +1,6 @@
++#!/usr/bin/env python
++from misc.utility.scons_hints import *
++
++Import("env")
++
++env.add_source_files(env.editor_sources, "*.cpp")
+diff --git a/editor/rust_build/rust_builder.cpp b/editor/rust_build/rust_builder.cpp
+new file mode 100644
+index 0000000..f092e8e
+--- /dev/null
++++ b/editor/rust_build/rust_builder.cpp
+@@ -0,0 +1,108 @@
++/**************************************************************************/
++/*  rust_builder.cpp                                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "rust_builder.h"
++
++#include "core/config/project_settings.h"
++#include "core/io/file_access.h"
++#include "core/object/callable_mp.h"
++#include "core/os/os.h"
++#include "editor/editor_node.h"
++#include "editor/themes/editor_scale.h"
++#include "scene/gui/dialogs.h"
++
++static String _shell_quote(const String &p_text) {
++	return "'" + p_text.replace("'", "'\\''") + "'";
++}
++
++String RustBuilder::read_library_name(const String &p_cargo_toml) {
++	const String text = FileAccess::get_file_as_string(p_cargo_toml);
++	const int package = text.find("[package]");
++	if (package == -1) {
++		return String();
++	}
++	for (const String &raw : text.substr(package).split("\n")) {
++		const String line = raw.strip_edges();
++		if (line.begins_with("name") && line.contains("=")) {
++			return line.get_slicec('=', 1).strip_edges().trim_prefix("\"").trim_suffix("\"").replace("-", "_");
++		}
++	}
++	return String();
++}
++
++String RustBuilder::make_script(const String &p_project_path, const String &p_library) {
++	String script;
++	script += "P=" + _shell_quote(p_project_path) + "\n";
++	script += "LIB=" + _shell_quote(p_library) + "\n";
++	// Termux needs the storage permission once to see the project folder.
++	script += "if [ ! -r \"$P/rust/Cargo.toml\" ]; then termux-setup-storage; sleep 8; fi\n";
++	script += "if [ ! -r \"$P/rust/Cargo.toml\" ]; then echo \"Termux cannot read $P. Allow storage access for Termux, then build again.\"; read -p 'Press Enter to close'; exit 1; fi\n";
++	script += "command -v cargo >/dev/null 2>&1 || { pkg update -y && pkg install -y rust; } || { echo 'Could not install Rust.'; read -p 'Press Enter to close'; exit 1; }\n";
++	// The build output stays inside Termux, because shared storage is slow and cannot hold everything cargo writes.
++	script += "export CARGO_TARGET_DIR=\"$HOME/.cache/mobdot-rust/$LIB\"\n";
++	script += "cd \"$P/rust\" && cargo build --release || { echo; echo 'The build failed. Fix the Rust code and build again.'; read -p 'Press Enter to close'; exit 1; }\n";
++	script += "mkdir -p \"$P/bin\" && cp \"$CARGO_TARGET_DIR/release/lib$LIB.so\" \"$P/bin/lib$LIB.so\" || { echo 'Could not copy the library.'; read -p 'Press Enter to close'; exit 1; }\n";
++	script += "echo; echo \"Done. bin/lib$LIB.so is updated. Go back to Godot and reopen the project.\"\n";
++	script += "read -p 'Press Enter to close'\n";
++	return script;
++}
++
++void RustBuilder::_build() {
++	const String root = ProjectSettings::get_singleton()->get_resource_path();
++	const String library = read_library_name(root.path_join("rust/Cargo.toml"));
++	if (library.is_empty()) {
++		EditorNode::get_singleton()->show_warning(TTR("Could not read the library name from rust/Cargo.toml."));
++		return;
++	}
++	const Error err = OS::get_singleton()->shell_open("mobdot-termux://run?script=" + make_script(root, library).uri_encode());
++	if (err == ERR_UNAVAILABLE) {
++		EditorNode::get_singleton()->show_warning(TTR("Termux is not installed. Install it from F-Droid or GitHub (not the Play Store version)."));
++	} else if (err != OK) {
++		EditorNode::get_singleton()->show_warning(TTR("Termux did not start the build. Follow the one-time setup in the previous dialog, then try again."));
++	}
++}
++
++void RustBuilder::show_dialog() {
++	const String root = ProjectSettings::get_singleton()->get_resource_path();
++	if (!FileAccess::exists(root.path_join("rust/Cargo.toml"))) {
++		EditorNode::get_singleton()->show_warning(TTR("This project has no rust/Cargo.toml. Create a project with the Rust language option first."));
++		return;
++	}
++
++	ConfirmationDialog *dialog = memnew(ConfirmationDialog);
++	dialog->set_title(TTR("Build Rust with Termux"));
++	dialog->set_text(TTR("Builds rust/ with Termux's Rust compiler and puts the library into bin/.\n\nOne-time setup in Termux:\n1. Run: mkdir -p ~/.termux && echo allow-external-apps=true >> ~/.termux/termux.properties\n2. Close Termux completely and open it again.\n3. Allow this app's Termux permission when Android asks.\n\nThe first build installs Rust in Termux, which takes a few minutes."));
++	dialog->set_ok_button_text(TTR("Build"));
++	dialog->connect(SceneStringName(confirmed), callable_mp_static(&RustBuilder::_build));
++	dialog->connect(SceneStringName(confirmed), callable_mp((Node *)dialog, &Node::queue_free), Object::CONNECT_DEFERRED);
++	dialog->connect("canceled", callable_mp((Node *)dialog, &Node::queue_free), Object::CONNECT_DEFERRED);
++	EditorNode::get_singleton()->get_gui_base()->add_child(dialog);
++	dialog->popup_centered(Size2(480, 0) * EDSCALE);
++}
+diff --git a/editor/rust_build/rust_builder.h b/editor/rust_build/rust_builder.h
+new file mode 100644
+index 0000000..c1d88e7
+--- /dev/null
++++ b/editor/rust_build/rust_builder.h
+@@ -0,0 +1,48 @@
++/**************************************************************************/
++/*  rust_builder.h                                                      */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "core/string/ustring.h"
++
++// Builds the project's Rust library on the phone itself, using the Rust compiler of Termux.
++// Termux's compiler runs natively on Android, so the library it produces loads in Godot as it is.
++// Android only: the editor sends the script to Termux through a "mobdot-termux://" link (see GodotIO.java).
++class RustBuilder {
++	static void _build();
++
++public:
++	// Project > Tools > "Build Rust with Termux".
++	static void show_dialog();
++	// The shell script Termux runs for a project folder and a library name.
++	static String make_script(const String &p_project_path, const String &p_library);
++	// The library name of a Cargo.toml, or an empty string.
++	static String read_library_name(const String &p_cargo_toml);
++};
 diff --git a/editor/scene/2d/canvas_editor_joystick.cpp b/editor/scene/2d/canvas_editor_joystick.cpp
 new file mode 100644
 index 0000000..d867862
@@ -1297,669 +1821,3 @@ index a3bc1c6..e3a0d30 100644
  
  protected:
  	void _notification(int p_what);
-diff --git a/editor/settings/editor_settings.cpp b/editor/settings/editor_settings.cpp
-index cc97008..3b472f0 100644
---- a/editor/settings/editor_settings.cpp
-+++ b/editor/settings/editor_settings.cpp
-@@ -567,7 +567,6 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
- 	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_ENUM, "interface/editor/appearance/show_update_spinner", 0, "Auto (Disabled),Enabled,Disabled")
- #endif
- 
--	_initial_set("interface/editor/display/keep_screen_on", false, true);
- 	EDITOR_SETTING_USAGE(Variant::INT, PROPERTY_HINT_RANGE, "interface/editor/timers/low_processor_mode_sleep_usec", 6900, "1,100000,1", PROPERTY_USAGE_DEFAULT | PROPERTY_USAGE_RESTART_IF_CHANGED)
- 	// Default unfocused usec sleep is for 10 FPS. Allow an unfocused FPS limit
- 	// as low as 1 FPS for those who really need low power usage (but don't need
-@@ -620,7 +619,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
- 	// Theme
- 	EDITOR_SETTING_BASIC(Variant::BOOL, PROPERTY_HINT_ENUM, "interface/theme/follow_system_theme", false, "")
- 	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/style", "Modern", "Modern,Classic")
--	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/color_preset", "Default", "Default,Breeze Dark,Godot 2,Godot 3,Gray,Light,Solarized (Dark),Solarized (Light),Black (OLED),Custom")
-+	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/color_preset", "Default", "Default,Aurora,Breeze Dark,Ember,Forest,Godot 2,Godot 3,Gray,Light,Liquid Glass (Dark),Liquid Glass (Light),Material 3 (Dark),Material 3 (Light),Midnight Moon,Midnight Sun,Ocean,Sakura,Solarized (Dark),Solarized (Light),Black (OLED),Custom")
- 	EDITOR_SETTING_BASIC(Variant::STRING, PROPERTY_HINT_ENUM, "interface/theme/spacing_preset", "Default", "Compact,Default,Spacious,Custom")
- 	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_ENUM, "interface/theme/icon_and_font_color", 0, "Auto,Dark,Light")
- 	EDITOR_SETTING_BASIC(Variant::COLOR, PROPERTY_HINT_NONE, "interface/theme/base_color", Color(0.14, 0.14, 0.14), "")
-@@ -642,7 +641,20 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
- 	bool has_touchscreen_ui = DisplayServer::get_singleton()->is_touchscreen_available();
- 	bool is_native_touchscreen = has_touchscreen_ui && !OS::get_singleton()->has_feature("xr_editor"); // Disable some touchscreen settings by default for the XR Editor.
- 
-+	_initial_set("interface/editor/display/keep_screen_on", is_native_touchscreen, true);
- 	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/enable_touch_optimizations", is_native_touchscreen, "")
-+	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/show_code_extra_keys", is_native_touchscreen, "")
-+	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/pinch_zoom_code", is_native_touchscreen, "")
-+	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/show_quick_buttons", is_native_touchscreen, "")
-+	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/script_focus_mode", is_native_touchscreen, "")
-+	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/script_files_drawer", is_native_touchscreen, "")
-+	set_restart_if_changed("interface/touchscreen/show_quick_buttons", true);
-+	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "interface/editor/behavior/autosave_minutes", is_native_touchscreen ? 3 : 0, "0,60,1")
-+	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/editor/behavior/autosave_when_app_pauses", is_native_touchscreen, "")
-+	set_restart_if_changed("interface/touchscreen/show_code_extra_keys", true);
-+	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "interface/touchscreen/screen_edge_margin", is_native_touchscreen ? 12 : 0, "0,64,1")
-+	set_restart_if_changed("interface/touchscreen/screen_edge_margin", true);
-+	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "interface/touchscreen/touch_target_boost", is_native_touchscreen ? 1 : 0, "0,4,1")
- 	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/enable_long_press_as_right_click", is_native_touchscreen, "")
- 	set_restart_if_changed("interface/touchscreen/enable_long_press_as_right_click", true);
- 	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/haptic_on_long_press", is_native_touchscreen, "")
-@@ -813,7 +825,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
- 	_initial_set("text_editor/appearance/gutters/show_info_gutter", true, true);
- 
- 	// Appearance: Minimap
--	_initial_set("text_editor/appearance/minimap/show_minimap", true, true);
-+	_initial_set("text_editor/appearance/minimap/show_minimap", !is_native_touchscreen, true);
- 	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "text_editor/appearance/minimap/minimap_width", 80, "50,250,1")
- 
- 	// Appearance: Drag Info Label
-@@ -1003,6 +1015,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
- 	// 3D: Navigation feel
- 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/orbit_sensitivity", 0.25, "0.01,20,0.001")
- 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/translation_sensitivity", 1.0, "0.01,20,0.001")
-+	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "editors/3d/navigation/two_finger_drag_pans", is_native_touchscreen, "")
- 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/orbit_inertia", 0.0, "0,1,0.001")
- 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/translation_inertia", 0.05, "0,1,0.001")
- 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/navigation_feel/zoom_inertia", 0.05, "0,1,0.001")
-@@ -1030,6 +1043,8 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
- 	EDITOR_SETTING(Variant::FLOAT, PROPERTY_HINT_RANGE, "editors/3d/view_plane_rotation_gizmo_scale", 1.14, "1.0,2.0,0.01,or_greater");
- 
- 	// 2D
-+	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "editors/2d/show_touch_joystick", is_native_touchscreen, "")
-+	set_restart_if_changed("editors/2d/show_touch_joystick", true);
- 	_initial_set("editors/2d/grid_color", Color(1.0, 1.0, 1.0, 0.07), true);
- 	_initial_set("editors/2d/guides_color", Color(0.6, 0.0, 0.8), true);
- 	_initial_set("editors/2d/smart_snapping_line_color", Color(0.9, 0.1, 0.1), true);
-diff --git a/editor/settings/input_event_configuration_dialog.cpp b/editor/settings/input_event_configuration_dialog.cpp
-index 04f0896..6dd40b3 100644
---- a/editor/settings/input_event_configuration_dialog.cpp
-+++ b/editor/settings/input_event_configuration_dialog.cpp
-@@ -34,6 +34,10 @@
- #include "core/object/callable_mp.h"
- #include "editor/editor_string_names.h"
- #include "editor/settings/event_listener_line_edit.h"
-+#include "editor/settings/visual_input_picker.h"
-+#include "scene/gui/scroll_container.h"
-+#include "scene/gui/tab_container.h"
-+#include "servers/display/display_server.h"
- #include "editor/themes/editor_scale.h"
- #include "scene/gui/check_box.h"
- #include "scene/gui/line_edit.h"
-@@ -499,10 +503,16 @@ void InputEventConfigurationDialog::_input_list_item_selected() {
- 	TreeItem *selected = input_list_tree->get_selected();
- 
- 	// Called form _set_event, do not update for a second time.
--	if (in_tree_update) {
-+	if (in_tree_update || !selected) {
- 		return;
- 	}
- 
-+	_apply_list_selection(selected);
-+}
-+
-+void InputEventConfigurationDialog::_apply_list_selection(TreeItem *selected) {
-+	ERR_FAIL_NULL(selected);
-+
- 	// Invalid tree selection - type only exists on the "category" items, which are not a valid selection.
- 	if (selected->has_meta("__type")) {
- 		return;
-@@ -592,6 +602,88 @@ void InputEventConfigurationDialog::_input_list_item_selected() {
- 	}
- }
- 
-+void InputEventConfigurationDialog::_visual_input_picked(int p_type, int p_id, int p_value) {
-+	// Make sure the item exists in the list: a search filter may have hidden it.
-+	if (!input_list_search->get_text().is_empty()) {
-+		input_list_search->clear();
-+		_update_input_list();
-+	}
-+
-+	InputType wanted;
-+	switch (p_type) {
-+		case VisualInputPicker::PICK_KEY:
-+			wanted = INPUT_KEY;
-+			break;
-+		case VisualInputPicker::PICK_MOUSE_BUTTON:
-+			wanted = INPUT_MOUSE_BUTTON;
-+			break;
-+		case VisualInputPicker::PICK_JOY_BUTTON:
-+			wanted = INPUT_JOY_BUTTON;
-+			break;
-+		default:
-+			wanted = INPUT_JOY_MOTION;
-+			break;
-+	}
-+
-+	for (TreeItem *category = input_list_tree->get_root()->get_first_child(); category; category = category->get_next()) {
-+		if ((int)category->get_meta("__type", 0) != (int)wanted) {
-+			continue;
-+		}
-+		for (TreeItem *item = category->get_first_child(); item; item = item->get_next()) {
-+			bool match = false;
-+			switch (wanted) {
-+				case INPUT_KEY:
-+					match = (int)item->get_meta("__keycode", 0) == p_id;
-+					break;
-+				case INPUT_MOUSE_BUTTON:
-+				case INPUT_JOY_BUTTON:
-+					match = (int)item->get_meta("__index", -1) == p_id;
-+					break;
-+				default:
-+					match = (int)item->get_meta("__axis", -1) == p_id && (int)item->get_meta("__value", 0) == p_value;
-+					break;
-+			}
-+			if (match) {
-+				// Selecting the item runs _input_list_item_selected(), which builds the event.
-+				// Select the item without running the selection handler through the signal, because
-+				// the tree may not report the item as selected yet while the signal is emitted.
-+				// The handler is called directly with the item instead.
-+				input_list_tree->deselect_all(); // Allows picking the same input twice.
-+				in_tree_update = true;
-+				category->set_collapsed(false);
-+				item->select(0);
-+				in_tree_update = false;
-+				_apply_list_selection(item);
-+				return;
-+			}
-+		}
-+	}
-+}
-+
-+void InputEventConfigurationDialog::_open_visual_picker() {
-+	// The picker is shown inside this dialog, in place of the full input list, and built on first use.
-+	ERR_FAIL_NULL(visual_picker_button);
-+	ERR_FAIL_NULL(manual_list_container);
-+
-+	if (!visual_picker) {
-+		visual_picker = memnew(VisualInputPicker);
-+		visual_picker->set_picked_callback(callable_mp(this, &InputEventConfigurationDialog::_visual_input_picked));
-+		Node *parent = visual_picker_button->get_parent();
-+		ERR_FAIL_NULL(parent);
-+		parent->add_child(visual_picker);
-+		parent->move_child(visual_picker, visual_picker_button->get_index() + 1);
-+		visual_picker->set_visible(false);
-+	}
-+
-+	const bool show_picker = !visual_picker->is_visible();
-+	if (show_picker) {
-+		visual_picker->set_allowed_types(allowed_input_types & INPUT_KEY, allowed_input_types & INPUT_MOUSE_BUTTON, allowed_input_types & (INPUT_JOY_BUTTON | INPUT_JOY_MOTION));
-+	}
-+	visual_picker->set_visible(show_picker);
-+	manual_list_container->set_visible(!show_picker);
-+	visual_picker_button->set_text(show_picker ? TTR("Show Full Input List") : TTR("Pick Visually (Keyboard, Mouse, Gamepad)"));
-+}
-+
- void InputEventConfigurationDialog::_device_selection_changed(int p_option_button_index) {
- 	// Subtract 1 as option index 0 corresponds to "All Devices" (value of -1)
- 	// and option index 1 corresponds to device 0, etc...
-@@ -692,7 +784,7 @@ void InputEventConfigurationDialog::popup_and_configure(const Ref<InputEvent> &p
- 		set_title(TTR("Event Configuration"));
- 	}
- 
--	popup_centered(Size2(0, 400) * EDSCALE);
-+	popup_centered_clamped(Size2i(Size2(0, 400) * EDSCALE), 0.9);
- }
- 
- Ref<InputEvent> InputEventConfigurationDialog::get_event() const {
-@@ -707,10 +799,22 @@ void InputEventConfigurationDialog::set_allowed_input_types(int p_type_masks) {
- InputEventConfigurationDialog::InputEventConfigurationDialog() {
- 	allowed_input_types = INPUT_KEY | INPUT_MOUSE_BUTTON | INPUT_JOY_BUTTON | INPUT_JOY_MOTION;
- 
--	set_min_size(Size2i(800, 0) * EDSCALE);
-+	// Keep the dialog inside the screen on phones.
-+	int min_width = (int)(800 * EDSCALE);
-+	if (DisplayServer *display_server = DisplayServer::get_singleton()) {
-+		min_width = MIN(min_width, (int)(display_server->window_get_size().x * 0.9));
-+	}
-+	set_min_size(Size2i(min_width, 0));
-+
-+	// The content scrolls, so the dialog never grows taller than the screen.
-+	ScrollContainer *dialog_scroll = memnew(ScrollContainer);
-+	dialog_scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_DISABLED);
-+	dialog_scroll->set_v_size_flags(Control::SIZE_EXPAND_FILL);
-+	add_child(dialog_scroll);
- 
- 	VBoxContainer *main_vbox = memnew(VBoxContainer);
--	add_child(main_vbox);
-+	main_vbox->set_h_size_flags(Control::SIZE_EXPAND_FILL);
-+	dialog_scroll->add_child(main_vbox);
- 
- 	event_as_text = memnew(Label);
- 	event_as_text->set_focus_mode(Control::FOCUS_ACCESSIBILITY);
-@@ -728,11 +832,18 @@ InputEventConfigurationDialog::InputEventConfigurationDialog() {
- 
- 	main_vbox->add_child(memnew(HSeparator));
- 
-+	visual_picker_button = memnew(Button);
-+	visual_picker_button->set_text(TTR("Pick Visually (Keyboard, Mouse, Gamepad)"));
-+	visual_picker_button->connect(SceneStringName(pressed), callable_mp(this, &InputEventConfigurationDialog::_open_visual_picker));
-+	main_vbox->add_child(visual_picker_button);
-+
- 	// List of all input options to manually select from.
- 	VBoxContainer *manual_vbox = memnew(VBoxContainer);
- 	manual_vbox->set_name("Manual Selection");
- 	manual_vbox->set_v_size_flags(Control::SIZE_EXPAND_FILL);
-+	manual_vbox->set_custom_minimum_size(Size2(0, 260) * EDSCALE);
- 	main_vbox->add_child(manual_vbox);
-+	manual_list_container = manual_vbox;
- 
- 	input_list_search = memnew(LineEdit);
- 	input_list_search->set_h_size_flags(Control::SIZE_EXPAND_FILL);
-diff --git a/editor/settings/input_event_configuration_dialog.h b/editor/settings/input_event_configuration_dialog.h
-index dd0aa9b..1044c99 100644
---- a/editor/settings/input_event_configuration_dialog.h
-+++ b/editor/settings/input_event_configuration_dialog.h
-@@ -32,13 +32,17 @@
- 
- #include "scene/gui/dialogs.h"
- 
-+class Button;
- class OptionButton;
- class Tree;
-+class TreeItem;
- class EventListenerLineEdit;
- class CheckBox;
- 
- // Confirmation Dialog used when configuring an input event.
- // Separate from ActionMapEditor for code cleanliness and separation of responsibilities.
-+class VisualInputPicker;
-+
- class InputEventConfigurationDialog : public ConfirmationDialog {
- 	GDCLASS(InputEventConfigurationDialog, ConfirmationDialog)
- private:
-@@ -71,6 +75,10 @@ private:
- 	// List of All Key/Mouse/Joypad input options.
- 	int allowed_input_types;
- 	Tree *input_list_tree = nullptr;
-+	// Built the first time it is opened, so the editor does not pay for it (or depend on it) at startup.
-+	VisualInputPicker *visual_picker = nullptr;
-+	Button *visual_picker_button = nullptr;
-+	Control *manual_list_container = nullptr;
- 	LineEdit *input_list_search = nullptr;
- 
- 	// Additional Options, shown depending on event selected
-@@ -125,6 +133,9 @@ private:
- 	void _update_input_list();
- 	void _input_list_item_activated();
- 	void _input_list_item_selected();
-+	void _visual_input_picked(int p_type, int p_id, int p_value);
-+	void _open_visual_picker();
-+	void _apply_list_selection(TreeItem *p_selected);
- 
- 	void _mod_toggled(bool p_checked, int p_index);
- 	void _autoremap_command_or_control_toggled(bool p_checked);
-diff --git a/editor/settings/visual_input_picker.cpp b/editor/settings/visual_input_picker.cpp
-new file mode 100644
-index 0000000..3671607
---- /dev/null
-+++ b/editor/settings/visual_input_picker.cpp
-@@ -0,0 +1,374 @@
-+/**************************************************************************/
-+/*  visual_input_picker.cpp                                               */
-+/**************************************************************************/
-+/*                         This file is part of:                          */
-+/*                             GODOT ENGINE                               */
-+/*                        https://godotengine.org                         */
-+/**************************************************************************/
-+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
-+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
-+/*                                                                        */
-+/* Permission is hereby granted, free of charge, to any person obtaining  */
-+/* a copy of this software and associated documentation files (the        */
-+/* "Software"), to deal in the Software without restriction, including    */
-+/* without limitation the rights to use, copy, modify, merge, publish,    */
-+/* distribute, sublicense, and/or sell copies of the Software, and to     */
-+/* permit persons to whom the Software is furnished to do so, subject to  */
-+/* the following conditions:                                              */
-+/*                                                                        */
-+/* The above copyright notice and this permission notice shall be         */
-+/* included in all copies or substantial portions of the Software.        */
-+/*                                                                        */
-+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
-+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
-+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
-+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
-+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
-+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
-+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
-+/**************************************************************************/
-+
-+#include "visual_input_picker.h"
-+
-+#include "core/input/input_enums.h"
-+#include "core/object/callable_mp.h"
-+#include "core/os/keyboard.h"
-+#include "editor/themes/editor_scale.h"
-+#include "scene/gui/box_container.h"
-+#include "scene/gui/button.h"
-+#include "scene/gui/flow_container.h"
-+#include "scene/gui/grid_container.h"
-+#include "scene/gui/scroll_container.h"
-+
-+Button *VisualInputPicker::_make_button(const String &p_text, int p_type, int p_id, int p_value, const Size2 &p_min_size) {
-+	Button *b = memnew(Button);
-+	b->set_text(p_text);
-+	b->set_custom_minimum_size(p_min_size * EDSCALE);
-+	b->set_clip_text(true);
-+	b->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
-+	b->connect(SceneStringName(pressed), callable_mp(this, &VisualInputPicker::_picked).bind(p_type, p_id, p_value));
-+	if (p_type == PICK_KEY) {
-+		keys_on_keyboard_page.insert(p_id);
-+	}
-+	return b;
-+}
-+
-+Control *VisualInputPicker::_make_spacer(const Size2 &p_min_size) {
-+	Control *c = memnew(Control);
-+	c->set_custom_minimum_size(p_min_size * EDSCALE);
-+	return c;
-+}
-+
-+HBoxContainer *VisualInputPicker::_make_key_row(const Vector<Pair<String, int>> &p_keys, float p_unit) {
-+	HBoxContainer *row = memnew(HBoxContainer);
-+	row->add_theme_constant_override("separation", 4 * EDSCALE);
-+	for (const Pair<String, int> &kv : p_keys) {
-+		if (kv.second == -1) {
-+			row->add_child(_make_spacer(Size2(p_unit * 0.5, 4)));
-+			continue;
-+		}
-+		// Width follows the label length so wide keys (Backspace, Enter, Space) get more room.
-+		const float width = kv.first == "Space" ? p_unit * 5 : MAX(p_unit, 10.0f * kv.first.length() + 16);
-+		row->add_child(_make_button(kv.first, PICK_KEY, kv.second, 0, Size2(width, 44)));
-+	}
-+	return row;
-+}
-+
-+void VisualInputPicker::_picked(int p_type, int p_id, int p_value) {
-+	if (picked_callback.is_valid()) {
-+		picked_callback.call(p_type, p_id, p_value);
-+	}
-+}
-+
-+void VisualInputPicker::_build_keyboard() {
-+	ScrollContainer *scroll = memnew(ScrollContainer);
-+	scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_AUTO);
-+	scroll->set_vertical_scroll_mode(ScrollContainer::SCROLL_MODE_AUTO);
-+	_add_page(0, scroll);
-+
-+	VBoxContainer *rows = memnew(VBoxContainer);
-+	rows->add_theme_constant_override("separation", 4 * EDSCALE);
-+	scroll->add_child(rows);
-+
-+	const float u = 44;
-+	typedef Vector<Pair<String, int>> Row;
-+
-+	auto add = [](Row &r, const String &p_label, Key p_key) {
-+		r.push_back(Pair<String, int>(p_label, (int)p_key));
-+	};
-+
-+	Row r0;
-+	add(r0, "Esc", Key::ESCAPE);
-+	r0.push_back(Pair<String, int>("", -1));
-+	for (int i = 0; i < 12; i++) {
-+		add(r0, "F" + itos(i + 1), (Key)((int)Key::F1 + i));
-+	}
-+	rows->add_child(_make_key_row(r0, u));
-+
-+	Row r1;
-+	add(r1, "`", Key::QUOTELEFT);
-+	for (int i = 1; i <= 9; i++) {
-+		add(r1, itos(i), (Key)((int)Key::KEY_0 + i));
-+	}
-+	add(r1, "0", Key::KEY_0);
-+	add(r1, "-", Key::MINUS);
-+	add(r1, "=", Key::EQUAL);
-+	add(r1, "Backspace", Key::BACKSPACE);
-+	rows->add_child(_make_key_row(r1, u));
-+
-+	Row r2;
-+	add(r2, "Tab", Key::TAB);
-+	const char *top = "QWERTYUIOP";
-+	for (int i = 0; top[i]; i++) {
-+		add(r2, String::chr(top[i]), (Key)((int)Key::A + (top[i] - 'A')));
-+	}
-+	add(r2, "[", Key::BRACKETLEFT);
-+	add(r2, "]", Key::BRACKETRIGHT);
-+	add(r2, "\\", Key::BACKSLASH);
-+	rows->add_child(_make_key_row(r2, u));
-+
-+	Row r3;
-+	add(r3, "Caps", Key::CAPSLOCK);
-+	const char *mid = "ASDFGHJKL";
-+	for (int i = 0; mid[i]; i++) {
-+		add(r3, String::chr(mid[i]), (Key)((int)Key::A + (mid[i] - 'A')));
-+	}
-+	add(r3, ";", Key::SEMICOLON);
-+	add(r3, "'", Key::APOSTROPHE);
-+	add(r3, "Enter", Key::ENTER);
-+	rows->add_child(_make_key_row(r3, u));
-+
-+	Row r4;
-+	add(r4, "Shift", Key::SHIFT);
-+	const char *bot = "ZXCVBNM";
-+	for (int i = 0; bot[i]; i++) {
-+		add(r4, String::chr(bot[i]), (Key)((int)Key::A + (bot[i] - 'A')));
-+	}
-+	add(r4, ",", Key::COMMA);
-+	add(r4, ".", Key::PERIOD);
-+	add(r4, "/", Key::SLASH);
-+	rows->add_child(_make_key_row(r4, u));
-+
-+	Row r5;
-+	add(r5, "Ctrl", Key::CTRL);
-+	add(r5, "Alt", Key::ALT);
-+	add(r5, "Space", Key::SPACE);
-+	add(r5, "Left", Key::LEFT);
-+	add(r5, "Up", Key::UP);
-+	add(r5, "Down", Key::DOWN);
-+	add(r5, "Right", Key::RIGHT);
-+	rows->add_child(_make_key_row(r5, u));
-+
-+	Row r6;
-+	add(r6, "Ins", Key::INSERT);
-+	add(r6, "Del", Key::KEY_DELETE);
-+	add(r6, "Home", Key::HOME);
-+	add(r6, "End", Key::END);
-+	add(r6, "PgUp", Key::PAGEUP);
-+	add(r6, "PgDn", Key::PAGEDOWN);
-+	rows->add_child(_make_key_row(r6, u));
-+}
-+
-+void VisualInputPicker::_build_more_keys() {
-+	ScrollContainer *scroll = memnew(ScrollContainer);
-+	scroll->set_horizontal_scroll_mode(ScrollContainer::SCROLL_MODE_DISABLED);
-+	_add_page(3, scroll);
-+
-+	HFlowContainer *flow = memnew(HFlowContainer);
-+	flow->set_h_size_flags(Control::SIZE_EXPAND_FILL);
-+	flow->add_theme_constant_override("h_separation", 4 * EDSCALE);
-+	flow->add_theme_constant_override("v_separation", 4 * EDSCALE);
-+	scroll->add_child(flow);
-+
-+	// Every key Godot knows about that has no button on the keyboard page (keypad, media, browser, function keys 13+, ...).
-+	HashSet<int> added;
-+	for (int i = 0; i < keycode_get_count(); i++) {
-+		const int keycode = keycode_get_value_by_index(i);
-+		if (keys_on_keyboard_page.has(keycode) || added.has(keycode)) {
-+			continue;
-+		}
-+		added.insert(keycode);
-+		flow->add_child(_make_button(keycode_get_name_by_index(i), PICK_KEY, keycode, 0, Size2(70, 44)));
-+	}
-+}
-+
-+void VisualInputPicker::_build_mouse() {
-+	GridContainer *grid = memnew(GridContainer);
-+	grid->set_columns(3);
-+	grid->add_theme_constant_override("h_separation", 6 * EDSCALE);
-+	grid->add_theme_constant_override("v_separation", 6 * EDSCALE);
-+	_add_page(1, grid);
-+
-+	struct Entry {
-+		const char *label;
-+		MouseButton button;
-+	};
-+	const Entry entries[] = {
-+		{ "Left Button", MouseButton::LEFT },
-+		{ "Middle Button", MouseButton::MIDDLE },
-+		{ "Right Button", MouseButton::RIGHT },
-+		{ "Wheel Up", MouseButton::WHEEL_UP },
-+		{ "Wheel Down", MouseButton::WHEEL_DOWN },
-+		{ "Extra Button 1", MouseButton::MB_XBUTTON1 },
-+		{ "Wheel Left", MouseButton::WHEEL_LEFT },
-+		{ "Wheel Right", MouseButton::WHEEL_RIGHT },
-+		{ "Extra Button 2", MouseButton::MB_XBUTTON2 },
-+	};
-+	for (const Entry &e : entries) {
-+		Button *b = _make_button(e.label, PICK_MOUSE_BUTTON, (int)e.button, 0, Size2(150, 56));
-+		b->set_h_size_flags(Control::SIZE_EXPAND_FILL);
-+		grid->add_child(b);
-+	}
-+}
-+
-+void VisualInputPicker::_build_gamepad() {
-+	ScrollContainer *scroll = memnew(ScrollContainer);
-+	_add_page(2, scroll);
-+
-+	VBoxContainer *root = memnew(VBoxContainer);
-+	root->add_theme_constant_override("separation", 6 * EDSCALE);
-+	scroll->add_child(root);
-+
-+	const Size2 s(90, 48);
-+
-+	// Shoulders and triggers.
-+	HBoxContainer *top = memnew(HBoxContainer);
-+	top->add_child(_make_button("L2", PICK_JOY_AXIS, (int)JoyAxis::TRIGGER_LEFT, 1, s));
-+	top->add_child(_make_button("L1", PICK_JOY_BUTTON, (int)JoyButton::LEFT_SHOULDER, 0, s));
-+	top->add_child(_make_spacer(Size2(60, 4)));
-+	top->add_child(_make_button("Back", PICK_JOY_BUTTON, (int)JoyButton::BACK, 0, s));
-+	top->add_child(_make_button("Guide", PICK_JOY_BUTTON, (int)JoyButton::GUIDE, 0, s));
-+	top->add_child(_make_button("Start", PICK_JOY_BUTTON, (int)JoyButton::START, 0, s));
-+	top->add_child(_make_spacer(Size2(60, 4)));
-+	top->add_child(_make_button("R1", PICK_JOY_BUTTON, (int)JoyButton::RIGHT_SHOULDER, 0, s));
-+	top->add_child(_make_button("R2", PICK_JOY_AXIS, (int)JoyAxis::TRIGGER_RIGHT, 1, s));
-+	root->add_child(top);
-+
-+	HBoxContainer *middle = memnew(HBoxContainer);
-+	middle->add_theme_constant_override("separation", 40 * EDSCALE);
-+	root->add_child(middle);
-+
-+	// D-pad.
-+	GridContainer *dpad = memnew(GridContainer);
-+	dpad->set_columns(3);
-+	dpad->add_child(_make_spacer(s));
-+	dpad->add_child(_make_button("Up", PICK_JOY_BUTTON, (int)JoyButton::DPAD_UP, 0, s));
-+	dpad->add_child(_make_spacer(s));
-+	dpad->add_child(_make_button("Left", PICK_JOY_BUTTON, (int)JoyButton::DPAD_LEFT, 0, s));
-+	dpad->add_child(_make_spacer(s));
-+	dpad->add_child(_make_button("Right", PICK_JOY_BUTTON, (int)JoyButton::DPAD_RIGHT, 0, s));
-+	dpad->add_child(_make_spacer(s));
-+	dpad->add_child(_make_button("Down", PICK_JOY_BUTTON, (int)JoyButton::DPAD_DOWN, 0, s));
-+	dpad->add_child(_make_spacer(s));
-+	middle->add_child(dpad);
-+
-+	// Face buttons.
-+	GridContainer *face = memnew(GridContainer);
-+	face->set_columns(3);
-+	face->add_child(_make_spacer(s));
-+	face->add_child(_make_button("Y", PICK_JOY_BUTTON, (int)JoyButton::Y, 0, s));
-+	face->add_child(_make_spacer(s));
-+	face->add_child(_make_button("X", PICK_JOY_BUTTON, (int)JoyButton::X, 0, s));
-+	face->add_child(_make_spacer(s));
-+	face->add_child(_make_button("B", PICK_JOY_BUTTON, (int)JoyButton::B, 0, s));
-+	face->add_child(_make_spacer(s));
-+	face->add_child(_make_button("A", PICK_JOY_BUTTON, (int)JoyButton::A, 0, s));
-+	face->add_child(_make_spacer(s));
-+	middle->add_child(face);
-+
-+	// Less common buttons.
-+	HBoxContainer *extra = memnew(HBoxContainer);
-+	extra->add_child(_make_button("Misc", PICK_JOY_BUTTON, (int)JoyButton::MISC1, 0, s));
-+	extra->add_child(_make_button("Paddle 1", PICK_JOY_BUTTON, (int)JoyButton::PADDLE1, 0, s));
-+	extra->add_child(_make_button("Paddle 2", PICK_JOY_BUTTON, (int)JoyButton::PADDLE2, 0, s));
-+	extra->add_child(_make_button("Paddle 3", PICK_JOY_BUTTON, (int)JoyButton::PADDLE3, 0, s));
-+	extra->add_child(_make_button("Paddle 4", PICK_JOY_BUTTON, (int)JoyButton::PADDLE4, 0, s));
-+	extra->add_child(_make_button("Touchpad", PICK_JOY_BUTTON, (int)JoyButton::TOUCHPAD, 0, s));
-+	root->add_child(extra);
-+
-+	// Sticks: press, and the four directions of each axis.
-+	struct Stick {
-+		const char *name;
-+		JoyButton press;
-+		JoyAxis x;
-+		JoyAxis y;
-+	};
-+	const Stick sticks[] = {
-+		{ "Left Stick", JoyButton::LEFT_STICK, JoyAxis::LEFT_X, JoyAxis::LEFT_Y },
-+		{ "Right Stick", JoyButton::RIGHT_STICK, JoyAxis::RIGHT_X, JoyAxis::RIGHT_Y },
-+	};
-+	for (const Stick &st : sticks) {
-+		HBoxContainer *line = memnew(HBoxContainer);
-+		line->add_child(_make_button(String(st.name) + " Click", PICK_JOY_BUTTON, (int)st.press, 0, Size2(150, 48)));
-+		line->add_child(_make_button("Up", PICK_JOY_AXIS, (int)st.y, -1, s));
-+		line->add_child(_make_button("Down", PICK_JOY_AXIS, (int)st.y, 1, s));
-+		line->add_child(_make_button("Left", PICK_JOY_AXIS, (int)st.x, -1, s));
-+		line->add_child(_make_button("Right", PICK_JOY_AXIS, (int)st.x, 1, s));
-+		root->add_child(line);
-+	}
-+}
-+
-+void VisualInputPicker::_add_page(int p_index, Control *p_page) {
-+	pages[p_index] = p_page;
-+	p_page->set_v_size_flags(Control::SIZE_EXPAND_FILL);
-+	p_page->set_h_size_flags(Control::SIZE_EXPAND_FILL);
-+	p_page->set_custom_minimum_size(Size2(0, 230) * EDSCALE);
-+	p_page->set_visible(false);
-+	add_child(p_page);
-+}
-+
-+void VisualInputPicker::_show_page(int p_page) {
-+	for (int i = 0; i < PAGE_COUNT; i++) {
-+		if (pages[i]) {
-+			pages[i]->set_visible(i == p_page);
-+		}
-+		if (tab_buttons[i]) {
-+			tab_buttons[i]->set_pressed_no_signal(i == p_page);
-+		}
-+	}
-+}
-+
-+void VisualInputPicker::set_allowed_types(bool p_keys, bool p_mouse, bool p_gamepad) {
-+	page_allowed[0] = p_keys;
-+	page_allowed[1] = p_mouse;
-+	page_allowed[2] = p_gamepad;
-+	page_allowed[3] = p_keys;
-+
-+	int first_allowed = -1;
-+	for (int i = 0; i < PAGE_COUNT; i++) {
-+		if (tab_buttons[i]) {
-+			tab_buttons[i]->set_visible(page_allowed[i]);
-+		}
-+		if (page_allowed[i] && first_allowed == -1) {
-+			first_allowed = i;
-+		}
-+	}
-+	if (first_allowed != -1) {
-+		_show_page(first_allowed);
-+	}
-+}
-+
-+VisualInputPicker::VisualInputPicker() {
-+	set_v_size_flags(Control::SIZE_EXPAND_FILL);
-+
-+	HBoxContainer *tabs = memnew(HBoxContainer);
-+	add_child(tabs);
-+	const char *titles[PAGE_COUNT] = { "Keyboard", "Mouse", "Gamepad", "More Keys" };
-+	for (int i = 0; i < PAGE_COUNT; i++) {
-+		Button *b = memnew(Button);
-+		b->set_text(titles[i]);
-+		b->set_toggle_mode(true);
-+		b->set_h_size_flags(Control::SIZE_EXPAND_FILL);
-+		b->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
-+		b->set_auto_translate_mode(AUTO_TRANSLATE_MODE_DISABLED);
-+		b->connect(SceneStringName(pressed), callable_mp(this, &VisualInputPicker::_show_page).bind(i));
-+		tabs->add_child(b);
-+		tab_buttons[i] = b;
-+	}
-+
-+	_build_keyboard();
-+	_build_mouse();
-+	_build_gamepad();
-+	_build_more_keys(); // After the keyboard page, so it only lists the keys that are not there yet.
-+	_show_page(0);
-+}

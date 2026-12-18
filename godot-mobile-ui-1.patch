@@ -1,12 +1,13 @@
 diff --git a/editor/SCsub b/editor/SCsub
-index 8e7bb70..5437758 100644
+index 8e7bb70..e2273b8 100644
 --- a/editor/SCsub
 +++ b/editor/SCsub
-@@ -82,6 +82,7 @@ if env.editor_build:
+@@ -82,6 +82,8 @@ if env.editor_build:
      SConscript("docks/SCsub")
      SConscript("export/SCsub")
      SConscript("file_system/SCsub")
 +    SConscript("git_client/SCsub")
++    SConscript("rust_build/SCsub")
      SConscript("gui/SCsub")
      SConscript("icons/SCsub")
      SConscript("inspector/SCsub")
@@ -354,7 +355,7 @@ index 5cd9157..c3cd503 100644
  
  	void start(Ref<RemoteDebuggerPeer> p_peer);
 diff --git a/editor/editor_node.cpp b/editor/editor_node.cpp
-index 2fb7e6c..69ac000 100644
+index 2fb7e6c..00635c5 100644
 --- a/editor/editor_node.cpp
 +++ b/editor/editor_node.cpp
 @@ -55,6 +55,7 @@
@@ -365,16 +366,17 @@ index 2fb7e6c..69ac000 100644
  #include "editor/debugger/editor_debugger_node.h"
  #include "editor/debugger/script_editor_debugger.h"
  #include "editor/doc/editor_help.h"
-@@ -148,6 +149,8 @@
+@@ -148,6 +149,9 @@
  #include "editor/settings/project_settings_editor.h"
  #include "editor/shader/editor_native_shader_source_visualizer.h"
  #include "editor/shader/shader_editor_plugin.h"
 +#include "editor/git_client/git_client_dock.h"
++#include "editor/rust_build/rust_builder.h"
 +#include "editor/shader/texture_graph_editor.h"
  #include "editor/shader/shader_text_editor.h"
  #include "editor/themes/editor_color_map.h"
  #include "editor/themes/editor_scale.h"
-@@ -159,6 +162,9 @@
+@@ -159,6 +163,9 @@
  #include "scene/2d/node_2d.h"
  #include "scene/3d/bone_attachment_3d.h"
  #include "scene/animation/animation_tree.h"
@@ -384,7 +386,7 @@ index 2fb7e6c..69ac000 100644
  #include "scene/gui/color_picker.h"
  #include "scene/gui/control.h"
  #include "scene/gui/dialogs.h"
-@@ -804,6 +810,11 @@ void EditorNode::_update_theme(bool p_skip_creation) {
+@@ -804,6 +811,11 @@ void EditorNode::_update_theme(bool p_skip_creation) {
  
  		if (main_menu_button != nullptr) {
  			main_menu_button->set_button_icon(theme->get_icon(SNAME("TripleBar"), EditorStringName(EditorIcons)));
@@ -396,7 +398,7 @@ index 2fb7e6c..69ac000 100644
  		}
  
  		editor_main_screen->add_theme_style_override(SceneStringName(panel), theme->get_stylebox(SNAME("Content"), EditorStringName(EditorStyles)));
-@@ -990,12 +1001,24 @@ void EditorNode::_notification(int p_what) {
+@@ -990,12 +1002,24 @@ void EditorNode::_notification(int p_what) {
  			}
  
  #ifdef ANDROID_ENABLED
@@ -422,7 +424,7 @@ index 2fb7e6c..69ac000 100644
  			}
  #endif
  		} break;
-@@ -1136,6 +1159,12 @@ void EditorNode::_notification(int p_what) {
+@@ -1136,6 +1160,12 @@ void EditorNode::_notification(int p_what) {
  			callable_mp(gdextension_manager, &GDExtensionManager::reload_extensions).call_deferred();
  		} break;
  
@@ -435,7 +437,7 @@ index 2fb7e6c..69ac000 100644
  		case NOTIFICATION_APPLICATION_FOCUS_OUT: {
  			// Save on focus loss before applying the FPS limit to avoid slowing down the saving process.
  			if (EDITOR_GET("interface/editor/behavior/save_on_focus_loss")) {
-@@ -1157,6 +1186,7 @@ void EditorNode::_notification(int p_what) {
+@@ -1157,6 +1187,7 @@ void EditorNode::_notification(int p_what) {
  		} break;
  
  		case EditorSettings::NOTIFICATION_EDITOR_SETTINGS_CHANGED: {
@@ -443,7 +445,7 @@ index 2fb7e6c..69ac000 100644
  			if (EditorSettings::get_singleton()->check_changed_settings_in_group("filesystem/file_dialog")) {
  				FileDialog::set_default_show_hidden_files(EDITOR_GET("filesystem/file_dialog/show_hidden_files"));
  				FileDialog::set_default_display_mode(EDITOR_GET("filesystem/file_dialog/display_mode"));
-@@ -2505,6 +2535,52 @@ int EditorNode::_save_external_resources(bool p_also_save_external_data) {
+@@ -2505,6 +2536,52 @@ int EditorNode::_save_external_resources(bool p_also_save_external_data) {
  	return saved;
  }
  
@@ -496,7 +498,7 @@ index 2fb7e6c..69ac000 100644
  void EditorNode::_save_scene_silently() {
  	// Save scene without displaying progress dialog. Used to work around
  	// errors about parent node being busy setting up children
-@@ -5689,6 +5765,31 @@ void EditorNode::_quick_opened(const String &p_file_path) {
+@@ -5689,6 +5766,31 @@ void EditorNode::_quick_opened(const String &p_file_path) {
  	load_scene_or_resource(p_file_path);
  }
  
@@ -528,7 +530,17 @@ index 2fb7e6c..69ac000 100644
  void EditorNode::_project_run_started() {
  	if (bool(EDITOR_GET("run/output/always_clear_output_on_play"))) {
  		log->clear();
-@@ -8541,6 +8642,51 @@ void EditorNode::_touch_actions_panel_mode_changed() {
+@@ -8303,6 +8405,9 @@ void EditorNode::_build_project_menu(bool p_dark_mode) {
+ 		tool_menu->add_shortcut(ED_GET_SHORTCUT("editor/clear_project_cache"), TOOLS_CLEAR_PROJECT_CACHE);
+ 	}
+ 	project_menu->add_submenu_node_item(TTRC("Tools"), tool_menu);
++#ifdef ANDROID_ENABLED
++	add_tool_menu_item(TTR("Build Rust with Termux"), callable_mp_static(&RustBuilder::show_dialog));
++#endif
+ 
+ 	project_menu->add_separator();
+ #ifdef WEB_ENABLED
+@@ -8541,6 +8646,51 @@ void EditorNode::_touch_actions_panel_mode_changed() {
  void EditorNode::_screen_orientation_changed(int p_new_orientation) {
  	portrait_mode = p_new_orientation == DisplayServerEnums::SENSOR_ORIENTATION_PORTRAIT;
  	vk_spacer->set_custom_minimum_size(Size2()); // Reset size.
@@ -580,7 +592,7 @@ index 2fb7e6c..69ac000 100644
  }
  #endif
  
-@@ -8916,6 +9062,14 @@ EditorNode::EditorNode() {
+@@ -8916,6 +9066,14 @@ EditorNode::EditorNode() {
  #ifdef ANDROID_ENABLED
  	base_vbox = memnew(VBoxContainer);
  	base_vbox->set_anchors_and_offsets_preset(Control::PRESET_FULL_RECT, Control::PRESET_MODE_MINSIZE, theme->get_constant(SNAME("window_border_margin"), EditorStringName(Editor)));
@@ -595,7 +607,7 @@ index 2fb7e6c..69ac000 100644
  
  	title_bar = memnew(EditorTitleBar);
  	base_vbox->add_child(title_bar);
-@@ -9383,6 +9537,53 @@ EditorNode::EditorNode() {
+@@ -9383,6 +9541,53 @@ EditorNode::EditorNode() {
  
  	right_menu_hb->add_child(renderer);
  
@@ -649,7 +661,7 @@ index 2fb7e6c..69ac000 100644
  	if (can_expand) {
  		// Add spacer to avoid other controls under the window minimize/maximize/close buttons (right side).
  		right_menu_spacer = memnew(Control);
-@@ -9482,6 +9683,11 @@ EditorNode::EditorNode() {
+@@ -9482,6 +9687,11 @@ EditorNode::EditorNode() {
  	log = memnew(EditorLog);
  	editor_dock_manager->add_dock(log);
  
@@ -661,7 +673,7 @@ index 2fb7e6c..69ac000 100644
  	center_split->connect(SceneStringName(resized), callable_mp(this, &EditorNode::_vp_resized));
  
  	native_shader_source_visualizer = memnew(EditorNativeShaderSourceVisualizer);
-@@ -9905,7 +10111,15 @@ EditorNode::EditorNode() {
+@@ -9905,7 +10115,15 @@ EditorNode::EditorNode() {
  		if (AssetLibraryEditorPlugin::get_library()) {
  			asset_lib_key = AssetLibraryEditorPlugin::get_library()->get_effective_layout_key();
  		}
