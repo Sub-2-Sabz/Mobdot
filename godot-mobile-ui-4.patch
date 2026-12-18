@@ -184,10 +184,10 @@ index 2445d3d..f1b5caa 100644
  	status_bar->set_h_size_flags(SIZE_EXPAND_FILL);
 diff --git a/editor/gui/code_editor_extra_keys.cpp b/editor/gui/code_editor_extra_keys.cpp
 new file mode 100644
-index 0000000..6905928
+index 0000000..f2bca0c
 --- /dev/null
 +++ b/editor/gui/code_editor_extra_keys.cpp
-@@ -0,0 +1,507 @@
+@@ -0,0 +1,511 @@
 +/**************************************************************************/
 +/*  code_editor_extra_keys.cpp                                              */
 +/**************************************************************************/
@@ -327,6 +327,9 @@ index 0000000..6905928
 +	symbols.keys.push_back(txt("[]", "[]", 1));
 +	symbols.keys.push_back(txt("{}", "{}", 1));
 +	symbols.keys.push_back(txt("\"\"", "\"\"", 1));
++	symbols.keys.push_back(txt("::", "::"));
++	symbols.keys.push_back(txt("->", "->"));
++	symbols.keys.push_back(txt("=>", "=>"));
 +	for (const String &s : String("' : = . , _ # / + - * < > ! & | $ @ % ; ~ ^ \\ ?").split(" ")) {
 +		symbols.keys.push_back(txt(s, s));
 +	}
@@ -471,6 +474,7 @@ index 0000000..6905928
 +		}
 +	}
 +
++	const String comment_prefix = text_editor->get_meta("mobdot_comment_prefix", "#");
 +	bool all_commented = true;
 +	bool any_code = false;
 +	int min_indent = INT_MAX;
@@ -481,7 +485,7 @@ index 0000000..6905928
 +			continue;
 +		}
 +		any_code = true;
-+		if (!t.begins_with("#")) {
++		if (!t.begins_with(comment_prefix)) {
 +			all_commented = false;
 +		}
 +		min_indent = MIN(min_indent, s.length() - t.length());
@@ -499,13 +503,13 @@ index 0000000..6905928
 +		}
 +		if (all_commented) {
 +			const int indent = s.length() - t.length();
-+			String rest = t.substr(1);
++			String rest = t.substr(comment_prefix.length());
 +			if (rest.begins_with(" ")) {
 +				rest = rest.substr(1);
 +			}
 +			text_editor->set_line(l, s.substr(0, indent) + rest);
 +		} else {
-+			text_editor->set_line(l, s.substr(0, min_indent) + "# " + s.substr(min_indent));
++			text_editor->set_line(l, s.substr(0, min_indent) + comment_prefix + " " + s.substr(min_indent));
 +		}
 +	}
 +	text_editor->end_complex_operation();
@@ -1195,10 +1199,10 @@ index 0000000..b3cff5b
 +env.add_source_files(env.editor_sources, "*.cpp")
 diff --git a/editor/rust_build/rust_builder.cpp b/editor/rust_build/rust_builder.cpp
 new file mode 100644
-index 0000000..f092e8e
+index 0000000..e8409e8
 --- /dev/null
 +++ b/editor/rust_build/rust_builder.cpp
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,111 @@
 +/**************************************************************************/
 +/*  rust_builder.cpp                                                      */
 +/**************************************************************************/
@@ -1268,7 +1272,10 @@ index 0000000..f092e8e
 +	script += "command -v cargo >/dev/null 2>&1 || { pkg update -y && pkg install -y rust; } || { echo 'Could not install Rust.'; read -p 'Press Enter to close'; exit 1; }\n";
 +	// The build output stays inside Termux, because shared storage is slow and cannot hold everything cargo writes.
 +	script += "export CARGO_TARGET_DIR=\"$HOME/.cache/mobdot-rust/$LIB\"\n";
-+	script += "cd \"$P/rust\" && cargo build --release || { echo; echo 'The build failed. Fix the Rust code and build again.'; read -p 'Press Enter to close'; exit 1; }\n";
++	// The Godot bindings are one of the biggest crates there is. A phone runs out of memory compiling them with the
++	// settings meant for GitHub, so build with one job and light settings (the Cargo.toml itself stays untouched).
++	script += "command -v termux-wake-lock >/dev/null 2>&1 && termux-wake-lock\n";
++	script += "cd \"$P/rust\" && cargo build --release -j 1 --config 'profile.release.lto=false' --config 'profile.release.opt-level=1' --config 'profile.release.codegen-units=16' --config 'profile.release.package.godot-core.opt-level=0' --config 'profile.release.package.godot-ffi.opt-level=0' || { echo; echo 'The build failed. If you see \"Killed\" or \"signal: 9\", the phone ran out of memory: close other apps and build again (finished steps are kept), or use the GitHub build.'; read -p 'Press Enter to close'; exit 1; }\n";
 +	script += "mkdir -p \"$P/bin\" && cp \"$CARGO_TARGET_DIR/release/lib$LIB.so\" \"$P/bin/lib$LIB.so\" || { echo 'Could not copy the library.'; read -p 'Press Enter to close'; exit 1; }\n";
 +	script += "echo; echo \"Done. bin/lib$LIB.so is updated. Go back to Godot and reopen the project.\"\n";
 +	script += "read -p 'Press Enter to close'\n";
@@ -1723,101 +1730,3 @@ index 394afdc..3b91eec 100644
  	void _zoom_callback(float p_zoom_factor, Vector2 p_origin, Ref<InputEvent> p_event);
  
  	Dictionary _get_context_data();
-diff --git a/editor/script/script_editor_plugin.cpp b/editor/script/script_editor_plugin.cpp
-index 348df2c..3ceb0b4 100644
---- a/editor/script/script_editor_plugin.cpp
-+++ b/editor/script/script_editor_plugin.cpp
-@@ -341,6 +341,7 @@ void DocumentList::drop_data_fw(const Point2 &p_point, const Variant &p_data, Co
- 
- void DocumentList::_document_selected(int p_index) {
- 	document_editor_container->_go_to_tab(item_list->get_item_metadata(p_index), true);
-+	document_editor_container->_close_files_drawer();
- }
- 
- void DocumentList::_document_clicked(int p_index, Vector2 p_local_mouse_pos, MouseButton p_mouse_button_index) {
-@@ -674,6 +675,7 @@ void DocumentOutline::_tree_selected() {
- 	} else if (EditorHelp *eh = Object::cast_to<EditorHelp>(active_editor)) {
- 		eh->scroll_to_section(line);
- 	}
-+	document_editor_container->_close_files_drawer();
- }
- 
- void DocumentOutline::_toggle_sort(bool p_alphabetic_sort) {
-@@ -2208,19 +2210,13 @@ void DocumentEditorContainer::_notification(int p_what) {
- 			}
- 
- 			last_kb_height = kb_height;
--			float spacer_height = 0.0f;
- 
--			if (EditorNode::get_singleton()->is_portrait()) {
--				// Reset virtual_keyboard_spacer and let EditorNode handle resizing in portrait mode.
--				virtual_keyboard_spacer->set_custom_minimum_size(Size2());
--			} else {
--				const float status_bar_height = 28 * EDSCALE;
--				const float control_bottom = get_global_position().y + get_size().y;
--				const float extra_bottom = get_viewport_rect().size.y - control_bottom;
--				spacer_height = float(kb_height) - extra_bottom - status_bar_height;
--				spacer_height = fmax(0, spacer_height);
--				virtual_keyboard_spacer->set_custom_minimum_size(Size2(0, spacer_height));
-+			// EditorNode shrinks the whole editor to the space above the keyboard, so no extra spacer is needed here.
-+			virtual_keyboard_spacer->set_custom_minimum_size(Size2());
-+			if (!EditorNode::get_singleton()->is_portrait() || EDITOR_GET("interface/touchscreen/script_focus_mode")) {
-+				// Give the code as much room as possible while the keyboard is open.
- 				EditorSceneTabs::get_singleton()->set_visible(kb_height == 0);
-+				menu_hb->set_visible(kb_height == 0);
- 			}
- 
- 			// Make sure caret is visible after resize.
-@@ -2229,6 +2225,9 @@ void DocumentEditorContainer::_notification(int p_what) {
- 					if (CodeEdit *text_editor = code_editor->get_text_editor()) {
- 						if (text_editor->has_focus()) {
- 							text_editor->adjust_viewport_to_caret();
-+							// The layout is resized after this frame's sort, so scroll to the caret again afterwards.
-+							// Otherwise the caret can stay hidden behind the virtual keyboard.
-+							callable_mp((TextEdit *)text_editor, &TextEdit::adjust_viewport_to_caret).call_deferred(0);
- 						}
- 					}
- 				}
-@@ -2256,6 +2255,13 @@ void DocumentEditorContainer::_close_builtin_scripts_from_scene(const String &p_
- 	}
- }
- 
-+void DocumentEditorContainer::_close_files_drawer() {
-+	// On touch devices the document list works like a drawer: picking a document closes it so the code gets the full width.
-+	if (toggle_files_button && toggle_files_button->is_pressed() && EDITOR_GET("interface/touchscreen/script_files_drawer")) {
-+		toggle_files_button->set_pressed(false);
-+	}
-+}
-+
- void DocumentEditorContainer::_toggle_files_pressed(bool p_pressed) {
- 	ERR_FAIL_NULL(list_split);
- 	list_split->set_visible(p_pressed);
-@@ -4082,7 +4088,7 @@ DocumentEditorContainer::DocumentEditorContainer(bool p_is_main_editor, const St
- 		es->save_project_metadata();
- 	}
- #endif
--	bool initial_state = EditorSettings::get_singleton()->get_project_metadata("show_files_panel", config_section, true);
-+	bool initial_state = EditorSettings::get_singleton()->get_project_metadata("show_files_panel", config_section, !bool(EDITOR_GET("interface/touchscreen/script_files_drawer")));
- 	toggle_files_button->set_pressed_no_signal(initial_state);
- 	_toggle_files_pressed(initial_state);
- 
-diff --git a/editor/script/script_editor_plugin.h b/editor/script/script_editor_plugin.h
-index a3bc1c6..e3a0d30 100644
---- a/editor/script/script_editor_plugin.h
-+++ b/editor/script/script_editor_plugin.h
-@@ -242,6 +242,7 @@ class DocumentEditorContainer : public MarginContainer {
- 	Button *site_search = nullptr;
- 
- 	friend class DocumentList;
-+	friend class DocumentOutline;
- 
- 	DocumentList *document_list = nullptr;
- 	HSplitContainer *script_split = nullptr;
-@@ -436,6 +437,7 @@ class DocumentEditorContainer : public MarginContainer {
- 	void _close_builtin_scripts_from_scene(const String &p_scene);
- 
- 	void _toggle_files_pressed(bool p_pressed);
-+	void _close_files_drawer();
- 
- protected:
- 	void _notification(int p_what);

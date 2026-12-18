@@ -1,5 +1,786 @@
+diff --git a/editor/script/rust_support.cpp b/editor/script/rust_support.cpp
+new file mode 100644
+index 0000000..0ce5af3
+--- /dev/null
++++ b/editor/script/rust_support.cpp
+@@ -0,0 +1,431 @@
++/**************************************************************************/
++/*  rust_support.cpp                                                       */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#include "rust_support.h"
++
++#include "editor/settings/editor_settings.h"
++#include "scene/gui/code_edit.h"
++
++static const char *const rust_control_keywords[] = {
++	"if", "else", "match", "loop", "while", "for", "in", "break", "continue", "return", "await", nullptr
++};
++
++static const char *const rust_keywords[] = {
++	"as", "async", "const", "crate", "dyn", "enum", "extern", "false", "fn", "impl", "let", "mod", "move",
++	"mut", "pub", "ref", "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe",
++	"use", "where", "union", nullptr
++};
++
++static const char *const rust_types[] = {
++	"i8", "i16", "i32", "i64", "i128", "isize", "u8", "u16", "u32", "u64", "u128", "usize", "f32", "f64",
++	"bool", "char", "str", "String", "Vec", "Option", "Result", "Box", "Rc", "Arc", "HashMap", "HashSet",
++	"Some", "None", "Ok", "Err",
++	// godot-rust (gdext).
++	"Gd", "Base", "OnReady", "GString", "StringName", "NodePath", "Variant", "Array", "Dictionary",
++	"VariantArray", "Callable", "Signal", "Vector2", "Vector2i", "Vector3", "Vector3i", "Vector4",
++	"Color", "Rect2", "Transform2D", "Transform3D", "Basis", "Quaternion", "Aabb", "Plane", "real",
++	"Object", "RefCounted", "Resource", "Node", "Node2D", "Node3D", "Control", "Sprite2D", "Sprite3D",
++	"CharacterBody2D", "CharacterBody3D", "RigidBody2D", "RigidBody3D", "Area2D", "Area3D", "Camera2D",
++	"Camera3D", "Label", "Button", "Timer", "PackedScene", "Engine", "Input", "INode", "INode2D",
++	"INode3D", "IControl", "IRefCounted", "IObject", "ICharacterBody2D", "ICharacterBody3D", nullptr
++};
++
++const char *const *RustSupport::get_keywords() {
++	return rust_keywords;
++}
++
++const char *const *RustSupport::get_control_keywords() {
++	return rust_control_keywords;
++}
++
++const char *const *RustSupport::get_types() {
++	return rust_types;
++}
++
++bool RustSupport::is_rust_path(const String &p_path) {
++	return p_path.get_extension().to_lower() == "rs";
++}
++
++void RustSupport::configure(CodeEdit *p_text_edit) {
++	ERR_FAIL_NULL(p_text_edit);
++
++	p_text_edit->clear_string_delimiters();
++	p_text_edit->clear_comment_delimiters();
++	p_text_edit->add_string_delimiter("\"", "\"", false);
++	p_text_edit->add_comment_delimiter("/*", "*/", false);
++	p_text_edit->add_comment_delimiter("//", "", true);
++
++	p_text_edit->set_auto_brace_completion_enabled(true);
++	p_text_edit->set_highlight_matching_braces_enabled(true);
++	if (!p_text_edit->has_auto_brace_completion_open_key("(")) {
++		p_text_edit->add_auto_brace_completion_pair("(", ")");
++	}
++	if (!p_text_edit->has_auto_brace_completion_open_key("[")) {
++		p_text_edit->add_auto_brace_completion_pair("[", "]");
++	}
++	if (!p_text_edit->has_auto_brace_completion_open_key("{")) {
++		p_text_edit->add_auto_brace_completion_pair("{", "}");
++	}
++	if (!p_text_edit->has_auto_brace_completion_open_key("\"")) {
++		p_text_edit->add_auto_brace_completion_pair("\"", "\"");
++	}
++	if (!p_text_edit->has_auto_brace_completion_open_key("/*")) {
++		p_text_edit->add_auto_brace_completion_pair("/*", "*/");
++	}
++
++	// Rust style: four spaces, new indentation after an opening brace.
++	p_text_edit->set_indent_using_spaces(true);
++	p_text_edit->set_indent_size(4);
++	p_text_edit->set_auto_indent_enabled(true);
++	TypedArray<String> indent_prefixes = { "{" };
++	p_text_edit->set_auto_indent_prefixes(indent_prefixes);
++
++	p_text_edit->set_code_completion_enabled(true);
++	TypedArray<String> completion_prefixes = { ".", ":", "#", "!" };
++	p_text_edit->set_code_completion_prefixes(completion_prefixes);
++
++	p_text_edit->set_line_folding_enabled(true);
++
++	// The touch key bar uses this for its comment toggle.
++	p_text_edit->set_meta("mobdot_comment_prefix", "//");
++}
++
++namespace {
++
++struct Snippet {
++	const char *display;
++	const char *text;
++};
++
++const Snippet rust_snippets[] = {
++	{ "fn", "fn name() {\n    \n}" },
++	{ "pub fn", "pub fn name() {\n    \n}" },
++	{ "fn main", "fn main() {\n    \n}" },
++	{ "struct", "struct Name {\n    \n}" },
++	{ "enum", "enum Name {\n    A,\n    B,\n}" },
++	{ "impl", "impl Name {\n    \n}" },
++	{ "trait", "trait Name {\n    \n}" },
++	{ "match", "match value {\n    _ => {}\n}" },
++	{ "if let", "if let Some(value) = option {\n    \n}" },
++	{ "for", "for item in items {\n    \n}" },
++	{ "while", "while condition {\n    \n}" },
++	{ "loop", "loop {\n    \n}" },
++	{ "mod tests", "#[cfg(test)]\nmod tests {\n    use super::*;\n\n    #[test]\n    fn it_works() {\n        \n    }\n}" },
++	// godot-rust.
++	{ "use godot::prelude::*;", "use godot::prelude::*;" },
++	{ "godot class (Node3D)", "#[derive(GodotClass)]\n#[class(base=Node3D)]\nstruct MyNode {\n    #[export]\n    speed: f32,\n    base: Base<Node3D>,\n}\n\n#[godot_api]\nimpl INode3D for MyNode {\n    fn init(base: Base<Node3D>) -> Self {\n        Self { speed: 1.0, base }\n    }\n\n    fn process(&mut self, delta: f64) {\n        let speed = self.speed;\n        self.base_mut().rotate_y(speed * delta as f32);\n    }\n}" },
++	{ "godot class (Node2D)", "#[derive(GodotClass)]\n#[class(base=Node2D)]\nstruct MyNode {\n    base: Base<Node2D>,\n}\n\n#[godot_api]\nimpl INode2D for MyNode {\n    fn init(base: Base<Node2D>) -> Self {\n        Self { base }\n    }\n\n    fn process(&mut self, _delta: f64) {\n    }\n}" },
++	{ "godot_api impl", "#[godot_api]\nimpl MyNode {\n    #[func]\n    fn hello(&self) {\n        godot_print!(\"Hello\");\n    }\n}" },
++	{ "#[func]", "#[func]" },
++	{ "#[export]", "#[export]" },
++	{ "#[signal]", "#[signal]\nfn my_signal();" },
++	{ "#[derive(GodotClass)]", "#[derive(GodotClass)]" },
++	{ "#[derive(Debug, Clone)]", "#[derive(Debug, Clone)]" },
++	{ "#[godot_api]", "#[godot_api]" },
++	{ "#[class(base=Node)]", "#[class(base=Node)]" },
++	{ "fn ready", "fn ready(&mut self) {\n    \n}" },
++	{ "fn process", "fn process(&mut self, delta: f64) {\n    \n}" },
++	{ "fn physics_process", "fn physics_process(&mut self, delta: f64) {\n    \n}" },
++	{ "fn input", "fn input(&mut self, event: Gd<InputEvent>) {\n    \n}" },
++};
++
++const char *const rust_macros[] = {
++	"println!", "print!", "eprintln!", "format!", "vec!", "panic!", "assert!", "assert_eq!", "assert_ne!",
++	"debug_assert!", "matches!", "todo!", "unimplemented!", "unreachable!", "write!", "writeln!",
++	"godot_print!", "godot_warn!", "godot_error!", "godot_print_rich!", "godot_script_error!", "dbg!", nullptr
++};
++
++const char *const rust_member_methods[] = {
++	"clone()", "unwrap()", "expect(\"\")", "unwrap_or(", "unwrap_or_default()", "is_some()", "is_none()",
++	"is_ok()", "is_err()", "ok_or(", "map(", "and_then(", "iter()", "iter_mut()", "into_iter()", "collect::<Vec<_>>()",
++	"len()", "is_empty()", "push(", "pop()", "insert(", "remove(", "get(", "contains(", "to_string()",
++	"as_str()", "to_owned()", "borrow()", "borrow_mut()", "as_ref()", "as_mut()", "into()",
++	// godot-rust.
++	"bind()", "bind_mut()", "base()", "base_mut()", "upcast()", "cast::<>()", "try_cast::<>()",
++	"get_node_as::<>(\"\")", "get_parent()", "get_child(", "add_child(", "queue_free()", "set_position(",
++	"get_position()", "set_rotation(", "set_scale(", "emit_signal(\"\", &[])", "connect(\"\", &Callable::from_fn(\"\", |_| Ok(Variant::nil())))",
++	"to_variant()", "to_gstring()", "set_visible(", "get_global_position()", "set_global_position(", nullptr
++};
++
++const char *const rust_path_items[] = {
++	"new()", "default()", "from(", "with_capacity(", "ZERO", "ONE", "prelude::*", "collections::HashMap",
++	"fmt", "mem::swap(", "f32::consts::PI", "from_xyz(", "new_gd()", "from_variant(", nullptr
++};
++
++bool _is_ident_char(char32_t c) {
++	return c == '_' || (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c > 127;
++}
++
++void _add(List<EditorLanguage::CompletionOption> *r_options, HashSet<String> &r_seen, EditorLanguage::CompletionKind p_kind, const String &p_display, const String &p_insert) {
++	if (r_seen.has(p_display)) {
++		return;
++	}
++	r_seen.insert(p_display);
++	EditorLanguage::CompletionOption option;
++	option.kind = p_kind;
++	option.display = p_display;
++	option.insert_text = p_insert;
++	r_options->push_back(option);
++}
++
++} // namespace
++
++void RustSupport::complete(void *p_ud, const String &p_code, List<EditorLanguage::CompletionOption> *r_options, bool &r_forced) {
++	const char32_t marker = 0xFFFF;
++	const int marker_pos = p_code.find_char(marker);
++	if (marker_pos < 0) {
++		return;
++	}
++
++	// Do not complete inside comments or strings on the caret line.
++	const int line_start = p_code.rfind("\n", marker_pos) + 1;
++	const String before = p_code.substr(line_start, marker_pos - line_start);
++	if (before.contains("//")) {
++		return;
++	}
++	int quotes = 0;
++	for (int i = 0; i < before.length(); i++) {
++		if (before[i] == '\\') {
++			i++;
++		} else if (before[i] == '"') {
++			quotes++;
++		}
++	}
++	if (quotes % 2 == 1) {
++		return;
++	}
++
++	// What is directly before the word being typed.
++	int word_start = marker_pos;
++	while (word_start > 0 && _is_ident_char(p_code[word_start - 1])) {
++		word_start--;
++	}
++	const char32_t c1 = word_start > 0 ? p_code[word_start - 1] : 0;
++	const char32_t c2 = word_start > 1 ? p_code[word_start - 2] : 0;
++
++	HashSet<String> seen;
++
++	if (c1 == '.') {
++		for (const char *const *m = rust_member_methods; *m; m++) {
++			_add(r_options, seen, EditorLanguage::CompletionKind::FUNCTION, *m, *m);
++		}
++	} else if (c1 == ':' && c2 == ':') {
++		for (const char *const *m = rust_path_items; *m; m++) {
++			_add(r_options, seen, EditorLanguage::CompletionKind::FUNCTION, *m, *m);
++		}
++		for (const char *const *t = rust_types; *t; t++) {
++			_add(r_options, seen, EditorLanguage::CompletionKind::CLASS, *t, *t);
++		}
++	} else if (c1 == '#') {
++		for (const Snippet &s : rust_snippets) {
++			const String display = s.display;
++			if (display.begins_with("#[")) {
++				// The "#" is already typed.
++				_add(r_options, seen, EditorLanguage::CompletionKind::KEYWORD, display, String(s.text).substr(1));
++			}
++		}
++		return;
++	} else {
++		for (const char *const *k = rust_control_keywords; *k; k++) {
++			_add(r_options, seen, EditorLanguage::CompletionKind::KEYWORD, *k, *k);
++		}
++		for (const char *const *k = rust_keywords; *k; k++) {
++			_add(r_options, seen, EditorLanguage::CompletionKind::KEYWORD, *k, *k);
++		}
++		for (const char *const *t = rust_types; *t; t++) {
++			_add(r_options, seen, EditorLanguage::CompletionKind::CLASS, *t, *t);
++		}
++		for (const char *const *m = rust_macros; *m; m++) {
++			_add(r_options, seen, EditorLanguage::CompletionKind::FUNCTION, *m, *m);
++		}
++		for (const Snippet &s : rust_snippets) {
++			_add(r_options, seen, EditorLanguage::CompletionKind::PLAIN_TEXT, s.display, s.text);
++		}
++	}
++
++	// Identifiers already used in this file.
++	int count = 0;
++	int i = 0;
++	const int length = p_code.length();
++	while (i < length && count < 600) {
++		if (_is_ident_char(p_code[i]) && !(p_code[i] >= '0' && p_code[i] <= '9')) {
++			int start = i;
++			while (i < length && _is_ident_char(p_code[i])) {
++				i++;
++			}
++			if (start <= marker_pos && marker_pos <= i) {
++				continue;
++			}
++			const String word = p_code.substr(start, i - start);
++			if (word.length() >= 3) {
++				_add(r_options, seen, EditorLanguage::CompletionKind::VARIABLE, word, word);
++				count++;
++			}
++		} else {
++			i++;
++		}
++	}
++}
++
++String RustSupport::check_brackets(const String &p_code, int &r_line, int &r_column) {
++	struct Open {
++		char32_t c;
++		int line;
++		int column;
++	};
++	Vector<Open> stack;
++
++	int line = 0;
++	int column = 0;
++	const int length = p_code.length();
++	int block_depth = 0;
++
++	for (int i = 0; i < length; i++) {
++		const char32_t c = p_code[i];
++		const char32_t next = i + 1 < length ? p_code[i + 1] : 0;
++
++		if (c == '\n') {
++			line++;
++			column = 0;
++			continue;
++		}
++
++		if (block_depth > 0) {
++			if (c == '*' && next == '/') {
++				block_depth--;
++				i++;
++				column++;
++			} else if (c == '/' && next == '*') {
++				block_depth++;
++				i++;
++				column++;
++			}
++			column++;
++			continue;
++		}
++
++		if (c == '/' && next == '/') {
++			while (i < length && p_code[i] != '\n') {
++				i++;
++			}
++			i--;
++			continue;
++		}
++		if (c == '/' && next == '*') {
++			block_depth++;
++			i++;
++			column += 2;
++			continue;
++		}
++		if (c == '"') {
++			const int start_line = line;
++			const int start_column = column;
++			i++;
++			column++;
++			bool closed = false;
++			while (i < length) {
++				if (p_code[i] == '\\') {
++					i += 2;
++					column += 2;
++					continue;
++				}
++				if (p_code[i] == '\n') {
++					line++;
++					column = 0;
++					i++;
++					continue;
++				}
++				if (p_code[i] == '"') {
++					closed = true;
++					break;
++				}
++				i++;
++				column++;
++			}
++			if (!closed) {
++				r_line = start_line;
++				r_column = start_column;
++				return "Unterminated string.";
++			}
++			column++;
++			continue;
++		}
++		if (c == '\'') {
++			// A character literal ('a', '\n') or a lifetime ('a).
++			if (next == '\\') {
++				int j = i + 3; // Skip the escaped character, it may be a quote.
++				while (j < length && p_code[j] != '\'' && p_code[j] != '\n') {
++					j++;
++				}
++				if (j < length && p_code[j] == '\'') {
++					column += j - i;
++					i = j;
++				}
++			} else if (i + 2 < length && p_code[i + 2] == '\'' && next != '\n') {
++				column += 2;
++				i += 2;
++			}
++			column++;
++			continue;
++		}
++
++		if (c == '(' || c == '[' || c == '{') {
++			stack.push_back({ c, line, column });
++		} else if (c == ')' || c == ']' || c == '}') {
++			const char32_t expected_open = c == ')' ? '(' : (c == ']' ? '[' : '{');
++			if (stack.is_empty()) {
++				r_line = line;
++				r_column = column;
++				return vformat("Unexpected closing '%s'.", String::chr(c));
++			}
++			const Open open = stack[stack.size() - 1];
++			if (open.c != expected_open) {
++				r_line = line;
++				r_column = column;
++				return vformat("Closing '%s' does not match the '%s' on line %d.", String::chr(c), String::chr(open.c), open.line + 1);
++			}
++			stack.resize(stack.size() - 1);
++		}
++		column++;
++	}
++
++	if (block_depth > 0) {
++		r_line = line;
++		r_column = 0;
++		return "Unterminated block comment.";
++	}
++	if (!stack.is_empty()) {
++		const Open open = stack[stack.size() - 1];
++		r_line = open.line;
++		r_column = open.column;
++		return vformat("Opening '%s' is never closed.", String::chr(open.c));
++	}
++	return String();
++}
+diff --git a/editor/script/rust_support.h b/editor/script/rust_support.h
+new file mode 100644
+index 0000000..0318019
+--- /dev/null
++++ b/editor/script/rust_support.h
+@@ -0,0 +1,58 @@
++/**************************************************************************/
++/*  rust_support.h                                                         */
++/**************************************************************************/
++/*                         This file is part of:                          */
++/*                             GODOT ENGINE                               */
++/*                        https://godotengine.org                         */
++/**************************************************************************/
++/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
++/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
++/*                                                                        */
++/* Permission is hereby granted, free of charge, to any person obtaining  */
++/* a copy of this software and associated documentation files (the        */
++/* "Software"), to deal in the Software without restriction, including    */
++/* without limitation the rights to use, copy, modify, merge, publish,    */
++/* distribute, sublicense, and/or sell copies of the Software, and to     */
++/* permit persons to whom the Software is furnished to do so, subject to  */
++/* the following conditions:                                              */
++/*                                                                        */
++/* The above copyright notice and this permission notice shall be         */
++/* included in all copies or substantial portions of the Software.        */
++/*                                                                        */
++/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
++/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
++/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
++/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
++/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
++/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
++/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
++/**************************************************************************/
++
++#pragma once
++
++#include "core/object/editor_language.h"
++#include "core/string/ustring.h"
++#include "core/templates/list.h"
++
++class CodeEdit;
++
++// Editing helpers for Rust (.rs) source files: editor setup, completion and
++// a light structural check. Everything is static so other editors can reuse it.
++class RustSupport {
++public:
++	static bool is_rust_path(const String &p_path);
++
++	// Auto pairs, comment and string delimiters, indentation and completion triggers.
++	static void configure(CodeEdit *p_text_edit);
++
++	// Signature matches CodeTextEditorCodeCompleteFunc (the user data is unused).
++	static void complete(void *p_ud, const String &p_code, List<EditorLanguage::CompletionOption> *r_options, bool &r_forced);
++
++	// Returns an empty string when the brackets balance, otherwise an error message.
++	// r_line and r_column point at the problem (zero based).
++	static String check_brackets(const String &p_code, int &r_line, int &r_column);
++
++	static const char *const *get_keywords();
++	static const char *const *get_control_keywords();
++	static const char *const *get_types();
++};
+diff --git a/editor/script/script_editor_plugin.cpp b/editor/script/script_editor_plugin.cpp
+index 348df2c..b9de61e 100644
+--- a/editor/script/script_editor_plugin.cpp
++++ b/editor/script/script_editor_plugin.cpp
+@@ -341,6 +341,7 @@ void DocumentList::drop_data_fw(const Point2 &p_point, const Variant &p_data, Co
+ 
+ void DocumentList::_document_selected(int p_index) {
+ 	document_editor_container->_go_to_tab(item_list->get_item_metadata(p_index), true);
++	document_editor_container->_close_files_drawer();
+ }
+ 
+ void DocumentList::_document_clicked(int p_index, Vector2 p_local_mouse_pos, MouseButton p_mouse_button_index) {
+@@ -674,6 +675,7 @@ void DocumentOutline::_tree_selected() {
+ 	} else if (EditorHelp *eh = Object::cast_to<EditorHelp>(active_editor)) {
+ 		eh->scroll_to_section(line);
+ 	}
++	document_editor_container->_close_files_drawer();
+ }
+ 
+ void DocumentOutline::_toggle_sort(bool p_alphabetic_sort) {
+@@ -2208,19 +2210,13 @@ void DocumentEditorContainer::_notification(int p_what) {
+ 			}
+ 
+ 			last_kb_height = kb_height;
+-			float spacer_height = 0.0f;
+ 
+-			if (EditorNode::get_singleton()->is_portrait()) {
+-				// Reset virtual_keyboard_spacer and let EditorNode handle resizing in portrait mode.
+-				virtual_keyboard_spacer->set_custom_minimum_size(Size2());
+-			} else {
+-				const float status_bar_height = 28 * EDSCALE;
+-				const float control_bottom = get_global_position().y + get_size().y;
+-				const float extra_bottom = get_viewport_rect().size.y - control_bottom;
+-				spacer_height = float(kb_height) - extra_bottom - status_bar_height;
+-				spacer_height = fmax(0, spacer_height);
+-				virtual_keyboard_spacer->set_custom_minimum_size(Size2(0, spacer_height));
++			// EditorNode shrinks the whole editor to the space above the keyboard, so no extra spacer is needed here.
++			virtual_keyboard_spacer->set_custom_minimum_size(Size2());
++			if (!EditorNode::get_singleton()->is_portrait() || EDITOR_GET("interface/touchscreen/script_focus_mode")) {
++				// Give the code as much room as possible while the keyboard is open.
+ 				EditorSceneTabs::get_singleton()->set_visible(kb_height == 0);
++				menu_hb->set_visible(kb_height == 0);
+ 			}
+ 
+ 			// Make sure caret is visible after resize.
+@@ -2229,6 +2225,9 @@ void DocumentEditorContainer::_notification(int p_what) {
+ 					if (CodeEdit *text_editor = code_editor->get_text_editor()) {
+ 						if (text_editor->has_focus()) {
+ 							text_editor->adjust_viewport_to_caret();
++							// The layout is resized after this frame's sort, so scroll to the caret again afterwards.
++							// Otherwise the caret can stay hidden behind the virtual keyboard.
++							callable_mp((TextEdit *)text_editor, &TextEdit::adjust_viewport_to_caret).call_deferred(0);
+ 						}
+ 					}
+ 				}
+@@ -2256,6 +2255,13 @@ void DocumentEditorContainer::_close_builtin_scripts_from_scene(const String &p_
+ 	}
+ }
+ 
++void DocumentEditorContainer::_close_files_drawer() {
++	// On touch devices the document list works like a drawer: picking a document closes it so the code gets the full width.
++	if (toggle_files_button && toggle_files_button->is_pressed() && EDITOR_GET("interface/touchscreen/script_files_drawer")) {
++		toggle_files_button->set_pressed(false);
++	}
++}
++
+ void DocumentEditorContainer::_toggle_files_pressed(bool p_pressed) {
+ 	ERR_FAIL_NULL(list_split);
+ 	list_split->set_visible(p_pressed);
+@@ -4082,7 +4088,7 @@ DocumentEditorContainer::DocumentEditorContainer(bool p_is_main_editor, const St
+ 		es->save_project_metadata();
+ 	}
+ #endif
+-	bool initial_state = EditorSettings::get_singleton()->get_project_metadata("show_files_panel", config_section, true);
++	bool initial_state = EditorSettings::get_singleton()->get_project_metadata("show_files_panel", config_section, !bool(EDITOR_GET("interface/touchscreen/script_files_drawer")));
+ 	toggle_files_button->set_pressed_no_signal(initial_state);
+ 	_toggle_files_pressed(initial_state);
+ 
+@@ -4306,6 +4312,10 @@ DocumentEditorContainer::DocumentEditorContainer(bool p_is_main_editor, const St
+ 	config_file_syntax_highlighter.instantiate();
+ 	register_syntax_highlighter(config_file_syntax_highlighter);
+ 
++	Ref<EditorRustSyntaxHighlighter> rust_syntax_highlighter;
++	rust_syntax_highlighter.instantiate();
++	register_syntax_highlighter(rust_syntax_highlighter);
++
+ 	Ref<GDShaderSyntaxHighlighter> gdshader_syntax_highlighter;
+ 	gdshader_syntax_highlighter.instantiate();
+ 	register_syntax_highlighter(gdshader_syntax_highlighter);
+diff --git a/editor/script/script_editor_plugin.h b/editor/script/script_editor_plugin.h
+index a3bc1c6..e3a0d30 100644
+--- a/editor/script/script_editor_plugin.h
++++ b/editor/script/script_editor_plugin.h
+@@ -242,6 +242,7 @@ class DocumentEditorContainer : public MarginContainer {
+ 	Button *site_search = nullptr;
+ 
+ 	friend class DocumentList;
++	friend class DocumentOutline;
+ 
+ 	DocumentList *document_list = nullptr;
+ 	HSplitContainer *script_split = nullptr;
+@@ -436,6 +437,7 @@ class DocumentEditorContainer : public MarginContainer {
+ 	void _close_builtin_scripts_from_scene(const String &p_scene);
+ 
+ 	void _toggle_files_pressed(bool p_pressed);
++	void _close_files_drawer();
+ 
+ protected:
+ 	void _notification(int p_what);
+diff --git a/editor/script/syntax_highlighters.cpp b/editor/script/syntax_highlighters.cpp
+index e963263..3c69853 100644
+--- a/editor/script/syntax_highlighters.cpp
++++ b/editor/script/syntax_highlighters.cpp
+@@ -30,6 +30,8 @@
+ 
+ #include "syntax_highlighters.h"
+ 
++#include "editor/script/rust_support.h"
++
+ #include "core/config/project_settings.h"
+ #include "core/object/class_db.h"
+ #include "core/object/script_language.h"
+@@ -312,6 +314,59 @@ Ref<EditorSyntaxHighlighter> EditorConfigFileSyntaxHighlighter::_create() const
+ 
+ ////
+ 
++void EditorRustSyntaxHighlighter::_update_cache() {
++	highlighter->set_text_edit(text_edit);
++	highlighter->clear_keyword_colors();
++	highlighter->clear_member_keyword_colors();
++	highlighter->clear_color_regions();
++
++	highlighter->set_number_color(EDITOR_GET("text_editor/theme/highlighting/number_color"));
++	highlighter->set_symbol_color(EDITOR_GET("text_editor/theme/highlighting/symbol_color"));
++	highlighter->set_function_color(EDITOR_GET("text_editor/theme/highlighting/function_color"));
++	highlighter->set_member_variable_color(EDITOR_GET("text_editor/theme/highlighting/member_variable_color"));
++
++	const Color keyword_color = EDITOR_GET("text_editor/theme/highlighting/keyword_color");
++	const Color control_flow_keyword_color = EDITOR_GET("text_editor/theme/highlighting/control_flow_keyword_color");
++	const Color type_color = EDITOR_GET("text_editor/theme/highlighting/base_type_color");
++
++	for (const char *const *k = RustSupport::get_control_keywords(); *k; k++) {
++		highlighter->add_keyword_color(*k, control_flow_keyword_color);
++	}
++	for (const char *const *k = RustSupport::get_keywords(); *k; k++) {
++		highlighter->add_keyword_color(*k, keyword_color);
++	}
++	for (const char *const *t = RustSupport::get_types(); *t; t++) {
++		highlighter->add_keyword_color(*t, type_color);
++	}
++
++	// Comments, longest start key last so "///" wins over "//".
++	const Color comment_color = EDITOR_GET("text_editor/theme/highlighting/comment_color");
++	const Color doc_comment_color = EDITOR_GET("text_editor/theme/highlighting/doc_comment_color");
++	highlighter->add_color_region("/*", "*/", comment_color, false);
++	highlighter->add_color_region("//", "", comment_color, true);
++	highlighter->add_color_region("/**", "*/", doc_comment_color, false);
++	highlighter->add_color_region("///", "", doc_comment_color, true);
++	highlighter->add_color_region("//!", "", doc_comment_color, true);
++	// "/**/" would otherwise start a doc comment that never ends.
++	highlighter->add_color_region("/**/", "", comment_color, true);
++
++	// Attributes such as #[derive(GodotClass)] and #![allow(...)].
++	const Color attribute_color = EDITOR_GET("text_editor/theme/highlighting/gdscript/annotation_color");
++	highlighter->add_color_region("#[", "]", attribute_color, false);
++	highlighter->add_color_region("#![", "]", attribute_color, false);
++
++	const Color string_color = EDITOR_GET("text_editor/theme/highlighting/string_color");
++	highlighter->add_color_region("\"", "\"", string_color, false);
++}
++
++Ref<EditorSyntaxHighlighter> EditorRustSyntaxHighlighter::_create() const {
++	Ref<EditorRustSyntaxHighlighter> syntax_highlighter;
++	syntax_highlighter.instantiate();
++	return syntax_highlighter;
++}
++
++////
++
+ void GDShaderSyntaxHighlighter::_update_cache() {
+ 	highlighter->set_text_edit(text_edit);
+ 	highlighter->clear_keyword_colors();
+diff --git a/editor/script/syntax_highlighters.h b/editor/script/syntax_highlighters.h
+index 09d2b58..5f789c9 100644
+--- a/editor/script/syntax_highlighters.h
++++ b/editor/script/syntax_highlighters.h
+@@ -142,6 +142,24 @@ public:
+ 	EditorConfigFileSyntaxHighlighter() { highlighter.instantiate(); }
+ };
+ 
++class EditorRustSyntaxHighlighter : public EditorSyntaxHighlighter {
++	GDCLASS(EditorRustSyntaxHighlighter, EditorSyntaxHighlighter)
++
++private:
++	Ref<CodeHighlighter> highlighter;
++
++public:
++	virtual void _update_cache() override;
++	virtual Dictionary _get_line_syntax_highlighting_impl(int p_line) override { return highlighter->get_line_syntax_highlighting(p_line); }
++
++	virtual PackedStringArray _get_supported_languages() const override { return PackedStringArray({ "rs" }); }
++	virtual String _get_name() const override { return "Rust"; }
++
++	virtual Ref<EditorSyntaxHighlighter> _create() const override;
++
++	EditorRustSyntaxHighlighter() { highlighter.instantiate(); }
++};
++
+ class GDShaderSyntaxHighlighter : public EditorSyntaxHighlighter {
+ 	GDCLASS(GDShaderSyntaxHighlighter, EditorSyntaxHighlighter)
+ 
+diff --git a/editor/script/text_editor.cpp b/editor/script/text_editor.cpp
+index 3cccf1b..902413f 100644
+--- a/editor/script/text_editor.cpp
++++ b/editor/script/text_editor.cpp
+@@ -31,12 +31,28 @@
+ #include "text_editor.h"
+ 
+ #include "core/io/json.h"
++#include "editor/script/rust_support.h"
+ #include "editor/script/script_editor_plugin.h"
+ #include "editor/settings/editor_settings.h"
+ 
+ void TextEditor::_validate_script() {
+ 	TextEditorBase::_validate_script();
+ 
++	if (_is_rust()) {
++		CodeEdit *te = code_editor->get_text_editor();
++		te->set_line_background_color(code_editor->get_error_pos().x, Color(0, 0, 0, 0));
++		code_editor->set_error("");
++
++		int error_line = 0;
++		int error_column = 0;
++		const String error = RustSupport::check_brackets(te->get_text(), error_line, error_column);
++		if (!error.is_empty()) {
++			code_editor->set_error(error.replace("[", "[lb]"));
++			code_editor->set_error_pos(error_line, error_column);
++			te->set_line_background_color(error_line, EDITOR_GET("text_editor/theme/highlighting/mark_color"));
++		}
++	}
++
+ 	Ref<JSON> json_file = edited_res;
+ 	if (json_file.is_valid()) {
+ 		CodeEdit *te = code_editor->get_text_editor();
+@@ -52,6 +68,19 @@ void TextEditor::_validate_script() {
+ 	}
+ }
+ 
++bool TextEditor::_is_rust() const {
++	return edited_res.is_valid() && RustSupport::is_rust_path(edited_res->get_path());
++}
++
++void TextEditor::set_edited_resource(const Ref<Resource> &p_res) {
++	TextEditorBase::set_edited_resource(p_res);
++
++	if (_is_rust()) {
++		RustSupport::configure(code_editor->get_text_editor());
++		code_editor->set_code_complete_func(RustSupport::complete, nullptr);
++	}
++}
++
+ void TextEditor::apply_code() {
+ 	Ref<TextFile> text_file = edited_res;
+ 	if (text_file.is_valid()) {
+diff --git a/editor/script/text_editor.h b/editor/script/text_editor.h
+index 2248f92..64bc713 100644
+--- a/editor/script/text_editor.h
++++ b/editor/script/text_editor.h
+@@ -51,8 +51,11 @@ protected:
+ 
+ 	virtual void _validate_script() override;
+ 
++	bool _is_rust() const;
++
+ public:
+ 	virtual void apply_code() override;
++	virtual void set_edited_resource(const Ref<Resource> &p_res) override;
+ 
+ 	virtual EditMenusBase *create_edit_menu(DocumentEditorContainer *p_document_editor_container) override { return memnew(EditMenusTEB(p_document_editor_container)); }
+ 
 diff --git a/editor/settings/editor_settings.cpp b/editor/settings/editor_settings.cpp
-index cc97008..3b472f0 100644
+index cc97008..2b7af76 100644
 --- a/editor/settings/editor_settings.cpp
 +++ b/editor/settings/editor_settings.cpp
 @@ -567,7 +567,6 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
@@ -40,6 +821,15 @@ index cc97008..3b472f0 100644
  	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/enable_long_press_as_right_click", is_native_touchscreen, "")
  	set_restart_if_changed("interface/touchscreen/enable_long_press_as_right_click", true);
  	EDITOR_SETTING(Variant::BOOL, PROPERTY_HINT_NONE, "interface/touchscreen/haptic_on_long_press", is_native_touchscreen, "")
+@@ -731,7 +743,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
+ 	// FileSystem
+ 	EDITOR_SETTING(Variant::INT, PROPERTY_HINT_RANGE, "docks/filesystem/thumbnail_size", 64, "32,224,16")
+ 	_initial_set("docks/filesystem/always_show_folders", true);
+-	_initial_set("docks/filesystem/textfile_extensions", "txt,md,cfg,ini,log,json,yml,yaml,toml,xml");
++	_initial_set("docks/filesystem/textfile_extensions", "txt,md,cfg,ini,log,json,yml,yaml,toml,xml,rs");
+ 	_initial_set("docks/filesystem/other_file_extensions", "ico,icns");
+ 	_initial_set("docks/filesystem/automatically_open_created_scripts", true);
+ 	_initial_set("docks/filesystem/ask_before_moving_files", true);
 @@ -813,7 +825,7 @@ void EditorSettings::_load_defaults(Ref<ConfigFile> p_extra_config) {
  	_initial_set("text_editor/appearance/gutters/show_info_gutter", true, true);
  
@@ -773,1204 +1563,3 @@ index 9c8c86e..9901abc 100644
  	EditorDockManager::get_singleton()->add_dock(shader_dock);
  
  	shader_container = memnew(DocumentEditorContainer(false, config_section, "shader_editor_cache.cfg"));
-diff --git a/editor/shader/texture_graph_editor.cpp b/editor/shader/texture_graph_editor.cpp
-new file mode 100644
-index 0000000..ddca0f2
---- /dev/null
-+++ b/editor/shader/texture_graph_editor.cpp
-@@ -0,0 +1,1195 @@
-+/**************************************************************************/
-+/*  texture_graph_editor.cpp                                              */
-+/**************************************************************************/
-+/*                         This file is part of:                          */
-+/*                             GODOT ENGINE                               */
-+/*                        https://godotengine.org                         */
-+/**************************************************************************/
-+/* Copyright (c) 2014-present Godot Engine contributors (see AUTHORS.md). */
-+/* Copyright (c) 2007-2014 Juan Linietsky, Ariel Manzur.                  */
-+/*                                                                        */
-+/* Permission is hereby granted, free of charge, to any person obtaining  */
-+/* a copy of this software and associated documentation files (the        */
-+/* "Software"), to deal in the Software without restriction, including    */
-+/* without limitation the rights to use, copy, modify, merge, publish,    */
-+/* distribute, sublicense, and/or sell copies of the Software, and to     */
-+/* permit persons to whom the Software is furnished to do so, subject to  */
-+/* the following conditions:                                              */
-+/*                                                                        */
-+/* The above copyright notice and this permission notice shall be         */
-+/* included in all copies or substantial portions of the Software.        */
-+/*                                                                        */
-+/* THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,        */
-+/* EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF     */
-+/* MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. */
-+/* IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY   */
-+/* CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF CONTRACT,   */
-+/* TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE      */
-+/* SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.                 */
-+/**************************************************************************/
-+
-+#include "texture_graph_editor.h"
-+
-+#include "core/io/file_access.h"
-+#include "core/io/image.h"
-+#include "core/io/json.h"
-+#include "core/math/math_funcs.h"
-+#include "core/object/callable_mp.h"
-+#include "editor/file_system/editor_file_system.h"
-+#include "editor/file_system/editor_paths.h"
-+#include "editor/gui/editor_file_dialog.h"
-+#include "editor/themes/editor_scale.h"
-+#include "scene/gui/box_container.h"
-+#include "scene/gui/button.h"
-+#include "scene/gui/check_button.h"
-+#include "scene/gui/color_picker.h"
-+#include "scene/gui/flow_container.h"
-+#include "scene/gui/graph_edit.h"
-+#include "scene/gui/graph_node.h"
-+#include "scene/gui/label.h"
-+#include "scene/gui/menu_button.h"
-+#include "scene/gui/option_button.h"
-+#include "scene/gui/popup_menu.h"
-+#include "scene/gui/spin_box.h"
-+#include "scene/gui/split_container.h"
-+#include "scene/gui/texture_rect.h"
-+#include "scene/resources/image_texture.h"
-+
-+TextureGraphEditor *TextureGraphEditor::singleton = nullptr;
-+
-+// ---------------------------------------------------------------------------------------------------------------------
-+// Math helpers. All noise wraps around, so baked textures tile without seams.
-+// ---------------------------------------------------------------------------------------------------------------------
-+
-+static float _tg_hash(int p_x, int p_y, int p_seed) {
-+	uint32_t h = (uint32_t)p_x * 374761393u + (uint32_t)p_y * 668265263u + (uint32_t)p_seed * 2246822519u + 1013904223u;
-+	h = (h ^ (h >> 13)) * 1274126177u;
-+	h = h ^ (h >> 16);
-+	return float(h & 0xFFFFFFu) / float(0xFFFFFF);
-+}
-+
-+static int _tg_wrap(int p_value, int p_period) {
-+	const int m = p_value % p_period;
-+	return m < 0 ? m + p_period : m;
-+}
-+
-+static float _tg_smooth(float p_from, float p_to, float p_x) {
-+	const float t = CLAMP((p_x - p_from) / MAX(p_to - p_from, 0.00001f), 0.0f, 1.0f);
-+	return t * t * (3.0f - 2.0f * t);
-+}
-+
-+static float _tg_value_noise(const Vector2 &p_pos, int p_period, int p_seed) {
-+	const int x0 = (int)Math::floor(p_pos.x);
-+	const int y0 = (int)Math::floor(p_pos.y);
-+	const float fx = p_pos.x - x0;
-+	const float fy = p_pos.y - y0;
-+	const float sx = fx * fx * (3.0f - 2.0f * fx);
-+	const float sy = fy * fy * (3.0f - 2.0f * fy);
-+	const float a = _tg_hash(_tg_wrap(x0, p_period), _tg_wrap(y0, p_period), p_seed);
-+	const float b = _tg_hash(_tg_wrap(x0 + 1, p_period), _tg_wrap(y0, p_period), p_seed);
-+	const float c = _tg_hash(_tg_wrap(x0, p_period), _tg_wrap(y0 + 1, p_period), p_seed);
-+	const float d = _tg_hash(_tg_wrap(x0 + 1, p_period), _tg_wrap(y0 + 1, p_period), p_seed);
-+	return Math::lerp(Math::lerp(a, b, sx), Math::lerp(c, d, sx), sy);
-+}
-+
-+static float _tg_cellular(const Vector2 &p_pos, int p_period, int p_seed) {
-+	const int cx = (int)Math::floor(p_pos.x);
-+	const int cy = (int)Math::floor(p_pos.y);
-+	float best = 10.0f;
-+	for (int dy = -1; dy <= 1; dy++) {
-+		for (int dx = -1; dx <= 1; dx++) {
-+			const int ix = cx + dx;
-+			const int iy = cy + dy;
-+			const int wx = _tg_wrap(ix, p_period);
-+			const int wy = _tg_wrap(iy, p_period);
-+			const Vector2 feature(ix + _tg_hash(wx, wy, p_seed), iy + _tg_hash(wx, wy, p_seed + 101));
-+			best = MIN(best, p_pos.distance_to(feature));
-+		}
-+	}
-+	return CLAMP(best, 0.0f, 1.0f);
-+}
-+
-+// type: 0 value, 1 cellular, 2 ridged, 3 billow.
-+static float _tg_noise(const Vector2 &p_uv, int p_type, int p_scale, int p_octaves, float p_roughness, int p_seed) {
-+	float sum = 0.0f;
-+	float amp = 1.0f;
-+	float norm = 0.0f;
-+	int period = MAX(p_scale, 1);
-+	Vector2 p = p_uv * period;
-+	for (int o = 0; o < p_octaves; o++) {
-+		float n = 0.0f;
-+		const int seed = p_seed + o * 17;
-+		switch (p_type) {
-+			case 1: {
-+				n = _tg_cellular(p, period, seed);
-+			} break;
-+			case 2: {
-+				n = 1.0f - Math::abs(2.0f * _tg_value_noise(p, period, seed) - 1.0f);
-+			} break;
-+			case 3: {
-+				n = Math::abs(2.0f * _tg_value_noise(p, period, seed) - 1.0f);
-+			} break;
-+			default: {
-+				n = _tg_value_noise(p, period, seed);
-+			} break;
-+		}
-+		sum += n * amp;
-+		norm += amp;
-+		amp *= p_roughness;
-+		p *= 2.0f;
-+		period *= 2;
-+	}
-+	return norm > 0.0f ? sum / norm : 0.0f;
-+}
-+
-+static float _tg_blend(int p_mode, float p_a, float p_b) {
-+	switch (p_mode) {
-+		case 1:
-+			return p_a + p_b;
-+		case 2:
-+			return p_a - p_b;
-+		case 3:
-+			return p_a * p_b;
-+		case 4:
-+			return 1.0f - (1.0f - p_a) * (1.0f - p_b);
-+		case 5:
-+			return p_a < 0.5f ? 2.0f * p_a * p_b : 1.0f - 2.0f * (1.0f - p_a) * (1.0f - p_b);
-+		case 6:
-+			return Math::abs(p_a - p_b);
-+		case 7:
-+			return MIN(p_a, p_b);
-+		case 8:
-+			return MAX(p_a, p_b);
-+		default:
-+			return p_b;
-+	}
-+}
-+
-+static Color _tg_gray(float p_value) {
-+	return Color(p_value, p_value, p_value, 1.0f);
-+}
-+
-+// ---------------------------------------------------------------------------------------------------------------------
-+// Node definitions.
-+// ---------------------------------------------------------------------------------------------------------------------
-+
-+void TextureGraphEditor::_init_defs() {
-+	defs.resize(TG_MAX);
-+
-+	auto title = [&](int t, const String &p_title, const String &p_inputs) {
-+		NodeDef &d = defs.write[t];
-+		d.title = p_title;
-+		if (!p_inputs.is_empty()) {
-+			d.inputs = p_inputs.split(",");
-+		}
-+	};
-+	auto add_float = [&](int t, const String &p_name, float p_min, float p_max, float p_step, float p_def) {
-+		ParamDef p;
-+		p.name = p_name;
-+		p.kind = PARAM_FLOAT;
-+		p.min = p_min;
-+		p.max = p_max;
-+		p.step = p_step;
-+		p.def = p_def;
-+		defs.write[t].params.push_back(p);
-+	};
-+	auto add_int = [&](int t, const String &p_name, int p_min, int p_max, int p_def) {
-+		ParamDef p;
-+		p.name = p_name;
-+		p.kind = PARAM_INT;
-+		p.min = p_min;
-+		p.max = p_max;
-+		p.step = 1;
-+		p.def = p_def;
-+		defs.write[t].params.push_back(p);
-+	};
-+	auto add_enum = [&](int t, const String &p_name, const String &p_options, int p_def) {
-+		ParamDef p;
-+		p.name = p_name;
-+		p.kind = PARAM_ENUM;
-+		p.options = p_options;
-+		p.def = p_def;
-+		defs.write[t].params.push_back(p);
-+	};
-+	auto add_color = [&](int t, const String &p_name, const Color &p_color) {
-+		ParamDef p;
-+		p.name = p_name;
-+		p.kind = PARAM_COLOR;
-+		p.def_color = p_color;
-+		defs.write[t].params.push_back(p);
-+	};
-+
-+	title(TG_COLOR, TTR("Color"), "");
-+	add_color(TG_COLOR, TTR("Color"), Color(0.8, 0.8, 0.8));
-+
-+	title(TG_NOISE, TTR("Noise"), "");
-+	add_enum(TG_NOISE, TTR("Type"), "Value,Cellular,Ridged,Billow", 0);
-+	add_int(TG_NOISE, TTR("Scale"), 1, 64, 4);
-+	add_int(TG_NOISE, TTR("Octaves"), 1, 8, 4);
-+	add_float(TG_NOISE, TTR("Roughness"), 0.0f, 1.0f, 0.01f, 0.5f);
-+	add_int(TG_NOISE, TTR("Seed"), 0, 999, 1);
-+
-+	title(TG_GRADIENT, TTR("Gradient"), "");
-+	add_enum(TG_GRADIENT, TTR("Type"), "Horizontal,Vertical,Diagonal,Radial,Angular,Mirror", 0);
-+	add_float(TG_GRADIENT, TTR("Sharpness"), 0.1f, 4.0f, 0.01f, 1.0f);
-+
-+	title(TG_CHECKER, TTR("Checker"), "");
-+	add_int(TG_CHECKER, TTR("Tiles"), 1, 64, 8);
-+
-+	title(TG_SHAPE, TTR("Shape"), "");
-+	add_enum(TG_SHAPE, TTR("Type"), "Circle,Square,Diamond,Ring", 0);
-+	add_float(TG_SHAPE, TTR("Size"), 0.0f, 1.0f, 0.01f, 0.6f);
-+	add_float(TG_SHAPE, TTR("Softness"), 0.0f, 1.0f, 0.01f, 0.1f);
-+
-+	title(TG_BLEND, TTR("Blend"), "A,B,Mask");
-+	add_enum(TG_BLEND, TTR("Mode"), "Mix,Add,Subtract,Multiply,Screen,Overlay,Difference,Min,Max", 0);
-+	add_float(TG_BLEND, TTR("Opacity"), 0.0f, 1.0f, 0.01f, 1.0f);
-+
-+	title(TG_ADJUST, TTR("Adjust"), "Input");
-+	add_float(TG_ADJUST, TTR("Brightness"), -1.0f, 1.0f, 0.01f, 0.0f);
-+	add_float(TG_ADJUST, TTR("Contrast"), 0.0f, 4.0f, 0.01f, 1.0f);
-+	add_float(TG_ADJUST, TTR("Gamma"), 0.1f, 4.0f, 0.01f, 1.0f);
-+	add_enum(TG_ADJUST, TTR("Invert"), "Off,On", 0);
-+
-+	title(TG_COLORIZE, TTR("Colorize"), "Input");
-+	add_color(TG_COLORIZE, TTR("Dark"), Color(0, 0, 0));
-+	add_color(TG_COLORIZE, TTR("Mid"), Color(0.5, 0.5, 0.5));
-+	add_color(TG_COLORIZE, TTR("Light"), Color(1, 1, 1));
-+	add_float(TG_COLORIZE, TTR("Mid Position"), 0.05f, 0.95f, 0.01f, 0.5f);
-+
-+	title(TG_WARP, TTR("Warp"), "Input,Offset");
-+	add_float(TG_WARP, TTR("Strength"), 0.0f, 1.0f, 0.01f, 0.15f);
-+
-+	title(TG_TILE, TTR("Transform"), "Input");
-+	add_float(TG_TILE, TTR("Scale X"), 0.1f, 16.0f, 0.01f, 1.0f);
-+	add_float(TG_TILE, TTR("Scale Y"), 0.1f, 16.0f, 0.01f, 1.0f);
-+	add_float(TG_TILE, TTR("Offset X"), -1.0f, 1.0f, 0.01f, 0.0f);
-+	add_float(TG_TILE, TTR("Offset Y"), -1.0f, 1.0f, 0.01f, 0.0f);
-+	add_float(TG_TILE, TTR("Rotate"), 0.0f, 360.0f, 1.0f, 0.0f);
-+
-+	title(TG_NORMAL, TTR("Normal Map"), "Height");
-+	add_float(TG_NORMAL, TTR("Strength"), 0.0f, 20.0f, 0.1f, 4.0f);
-+
-+	title(TG_OUTPUT, TTR("Output"), "Color");
-+}
-+
-+// ---------------------------------------------------------------------------------------------------------------------
-+// Evaluation.
-+// ---------------------------------------------------------------------------------------------------------------------
-+
-+Color TextureGraphEditor::_eval_input(int p_id, int p_port, const Vector2 &p_uv, int p_depth, const Color &p_default) const {
-+	for (const Conn &c : conns) {
-+		if (c.to == p_id && c.port == p_port) {
-+			return _eval(c.from, p_uv, p_depth + 1);
-+		}
-+	}
-+	return p_default;
-+}
-+
-+Color TextureGraphEditor::_eval(int p_id, const Vector2 &p_uv, int p_depth) const {
-+	const Color black(0, 0, 0, 1);
-+	if (p_depth > 48) {
-+		return black;
-+	}
-+	const GNode *n = nodes.getptr(p_id);
-+	if (!n) {
-+		return black;
-+	}
-+	const Vector2 uv(p_uv.x - Math::floor(p_uv.x), p_uv.y - Math::floor(p_uv.y));
-+	const Array &pr = n->params;
-+
-+	switch (n->type) {
-+		case TG_COLOR: {
-+			return (Color)pr[0];
-+		}
-+		case TG_NOISE: {
-+			const float v = _tg_noise(uv, (int)pr[0], (int)pr[1], (int)pr[2], (float)pr[3], (int)pr[4]);
-+			return _tg_gray(v);
-+		}
-+		case TG_GRADIENT: {
-+			float t = 0.0f;
-+			switch ((int)pr[0]) {
-+				case 1:
-+					t = uv.y;
-+					break;
-+				case 2:
-+					t = (uv.x + uv.y) * 0.5f;
-+					break;
-+				case 3:
-+					t = 1.0f - MIN((uv - Vector2(0.5f, 0.5f)).length() * 2.0f, 1.0f);
-+					break;
-+				case 4:
-+					t = Math::atan2(uv.y - 0.5f, uv.x - 0.5f) / Math::TAU + 0.5f;
-+					break;
-+				case 5:
-+					t = 1.0f - Math::abs(uv.x * 2.0f - 1.0f);
-+					break;
-+				default:
-+					t = uv.x;
-+					break;
-+			}
-+			return _tg_gray(Math::pow(CLAMP(t, 0.0f, 1.0f), (float)pr[1]));
-+		}
-+		case TG_CHECKER: {
-+			const int tiles = MAX((int)pr[0], 1);
-+			const int ix = (int)Math::floor(uv.x * tiles);
-+			const int iy = (int)Math::floor(uv.y * tiles);
-+			return _tg_gray(((ix + iy) & 1) ? 1.0f : 0.0f);
-+		}
-+		case TG_SHAPE: {
-+			const float size = (float)pr[1];
-+			const float soft = (float)pr[2];
-+			const Vector2 d = uv - Vector2(0.5f, 0.5f);
-+			float v = 0.0f;
-+			switch ((int)pr[0]) {
-+				case 1: {
-+					const float dist = MAX(Math::abs(d.x), Math::abs(d.y)) * 2.0f;
-+					v = 1.0f - _tg_smooth(size - soft, size + 0.0001f, dist);
-+				} break;
-+				case 2: {
-+					const float dist = (Math::abs(d.x) + Math::abs(d.y)) * 2.0f;
-+					v = 1.0f - _tg_smooth(size - soft, size + 0.0001f, dist);
-+				} break;
-+				case 3: {
-+					const float dist = Math::abs(d.length() * 2.0f - size);
-+					v = 1.0f - _tg_smooth(0.04f, 0.04f + soft + 0.0001f, dist);
-+				} break;
-+				default: {
-+					const float dist = d.length() * 2.0f;
-+					v = 1.0f - _tg_smooth(size - soft, size + 0.0001f, dist);
-+				} break;
-+			}
-+			return _tg_gray(v);
-+		}
-+		case TG_BLEND: {
-+			const Color a = _eval_input(p_id, 0, uv, p_depth, black);
-+			const Color b = _eval_input(p_id, 1, uv, p_depth, Color(1, 1, 1, 1));
-+			float opacity = (float)pr[1];
-+			bool has_mask = false;
-+			for (const Conn &c : conns) {
-+				if (c.to == p_id && c.port == 2) {
-+					has_mask = true;
-+				}
-+			}
-+			if (has_mask) {
-+				opacity *= _eval_input(p_id, 2, uv, p_depth, Color(1, 1, 1, 1)).get_luminance();
-+			}
-+			const int mode = (int)pr[0];
-+			const Color mixed(_tg_blend(mode, a.r, b.r), _tg_blend(mode, a.g, b.g), _tg_blend(mode, a.b, b.b), a.a);
-+			return a.lerp(mixed, opacity).clamp();
-+		}
-+		case TG_ADJUST: {
-+			const Color c = _eval_input(p_id, 0, uv, p_depth, black);
-+			const float brightness = (float)pr[0];
-+			const float contrast = (float)pr[1];
-+			const float gamma = MAX((float)pr[2], 0.01f);
-+			const bool invert = (int)pr[3] == 1;
-+			float ch[3] = { c.r, c.g, c.b };
-+			for (int i = 0; i < 3; i++) {
-+				float v = (ch[i] - 0.5f) * contrast + 0.5f + brightness;
-+				v = Math::pow(MAX(v, 0.0f), 1.0f / gamma);
-+				v = CLAMP(v, 0.0f, 1.0f);
-+				ch[i] = invert ? 1.0f - v : v;
-+			}
-+			return Color(ch[0], ch[1], ch[2], c.a);
-+		}
-+		case TG_COLORIZE: {
-+			const float t = CLAMP(_eval_input(p_id, 0, uv, p_depth, black).get_luminance(), 0.0f, 1.0f);
-+			const Color dark = pr[0];
-+			const Color mid = pr[1];
-+			const Color light = pr[2];
-+			const float mid_pos = CLAMP((float)pr[3], 0.01f, 0.99f);
-+			if (t < mid_pos) {
-+				return dark.lerp(mid, t / mid_pos);
-+			}
-+			return mid.lerp(light, (t - mid_pos) / (1.0f - mid_pos));
-+		}
-+		case TG_WARP: {
-+			const float strength = (float)pr[0];
-+			const float wx = _eval_input(p_id, 1, uv, p_depth, Color(0.5, 0.5, 0.5, 1)).get_luminance();
-+			const float wy = _eval_input(p_id, 1, uv + Vector2(0.37f, 0.71f), p_depth, Color(0.5, 0.5, 0.5, 1)).get_luminance();
-+			const Vector2 warped = uv + Vector2(wx - 0.5f, wy - 0.5f) * strength * 2.0f;
-+			return _eval_input(p_id, 0, warped, p_depth, black);
-+		}
-+		case TG_TILE: {
-+			Vector2 q = uv - Vector2(0.5f, 0.5f);
-+			q = q.rotated(Math::deg_to_rad((float)pr[4]));
-+			q = Vector2(q.x * (float)pr[0], q.y * (float)pr[1]);
-+			q += Vector2(0.5f + (float)pr[2], 0.5f + (float)pr[3]);
-+			return _eval_input(p_id, 0, q, p_depth, black);
-+		}
-+		case TG_NORMAL: {
-+			const float e = 1.0f / 256.0f;
-+			const float strength = (float)pr[0];
-+			const float hx1 = _eval_input(p_id, 0, uv + Vector2(e, 0), p_depth, black).get_luminance();
-+			const float hx0 = _eval_input(p_id, 0, uv - Vector2(e, 0), p_depth, black).get_luminance();
-+			const float hy1 = _eval_input(p_id, 0, uv + Vector2(0, e), p_depth, black).get_luminance();
-+			const float hy0 = _eval_input(p_id, 0, uv - Vector2(0, e), p_depth, black).get_luminance();
-+			const float sx = (hx1 - hx0) / (2.0f * e);
-+			const float sy = (hy1 - hy0) / (2.0f * e);
-+			const Vector3 normal = Vector3(-sx * strength * 0.1f, -sy * strength * 0.1f, 1.0f).normalized();
-+			return Color(normal.x * 0.5f + 0.5f, normal.y * 0.5f + 0.5f, normal.z * 0.5f + 0.5f, 1.0f);
-+		}
-+		case TG_OUTPUT: {
-+			return _eval_input(p_id, 0, uv, p_depth, black);
-+		}
-+		default:
-+			break;
-+	}
-+	return black;
-+}
-+
-+Ref<Image> TextureGraphEditor::_render(int p_target, int p_size, bool p_tiled) const {
-+	Ref<Image> img = Image::create_empty(p_size, p_size, false, Image::FORMAT_RGBA8);
-+	const float scale = p_tiled ? 2.0f : 1.0f;
-+	for (int y = 0; y < p_size; y++) {
-+		for (int x = 0; x < p_size; x++) {
-+			const Vector2 uv((x + 0.5f) / p_size * scale, (y + 0.5f) / p_size * scale);
-+			img->set_pixel(x, y, _eval(p_target, uv, 0).clamp());
-+		}
-+	}
-+	return img;
-+}
-+
-+// ---------------------------------------------------------------------------------------------------------------------
-+// Graph model and nodes.
-+// ---------------------------------------------------------------------------------------------------------------------
-+
-+Vector2 TextureGraphEditor::_new_node_position() const {
-+	const Vector2 stagger = Vector2(24, 24) * (nodes.size() % 6);
-+	return (graph->get_scroll_offset() + Vector2(60, 60) * EDSCALE + stagger) / graph->get_zoom();
-+}
-+
-+int TextureGraphEditor::_add_node(int p_type, const Vector2 &p_pos, const Array &p_params, int p_id) {
-+	ERR_FAIL_INDEX_V(p_type, TG_MAX, -1);
-+	const int id = p_id >= 0 ? p_id : next_id;
-+	next_id = MAX(next_id, id + 1);
-+
-+	const NodeDef &def = defs[p_type];
-+	GNode node;
-+	node.type = p_type;
-+	node.pos = p_pos;
-+	for (int i = 0; i < def.params.size(); i++) {
-+		const ParamDef &pd = def.params[i];
-+		if (i < p_params.size()) {
-+			node.params.push_back(p_params[i]);
-+		} else if (pd.kind == PARAM_COLOR) {
-+			node.params.push_back(pd.def_color);
-+		} else if (pd.kind == PARAM_INT || pd.kind == PARAM_ENUM) {
-+			node.params.push_back((int)pd.def);
-+		} else {
-+			node.params.push_back(pd.def);
-+		}
-+	}
-+	nodes[id] = node;
-+	_build_node_ui(id);
-+	return id;
-+}
-+
-+void TextureGraphEditor::_build_node_ui(int p_id) {
-+	const GNode &n = nodes[p_id];
-+	const NodeDef &def = defs[n.type];
-+
-+	GraphNode *gn = memnew(GraphNode);
-+	gn->set_name(itos(p_id));
-+	gn->set_title(def.title);
-+	gn->set_position_offset(n.pos);
-+	graph->add_child(gn);
-+	ui_nodes[p_id] = gn;
-+
-+	const Color port_color(0.85f, 0.85f, 0.85f);
-+	const int rows = MAX(def.inputs.size(), 1);
-+	for (int i = 0; i < rows; i++) {
-+		const bool has_in = i < def.inputs.size();
-+		const bool has_out = (i == 0 && n.type != TG_OUTPUT);
-+		Label *label = memnew(Label);
-+		label->set_text(has_in ? def.inputs[i] : TTR("Result"));
-+		if (!has_in) {
-+			label->set_horizontal_alignment(HORIZONTAL_ALIGNMENT_RIGHT);
-+		}
-+		gn->add_child(label);
-+		gn->set_slot(i, has_in, 0, port_color, has_out, 0, port_color);
-+	}
-+
-+	for (int j = 0; j < def.params.size(); j++) {
-+		const ParamDef &pd = def.params[j];
-+		Control *ctrl = nullptr;
-+		switch (pd.kind) {
-+			case PARAM_FLOAT:
-+			case PARAM_INT: {
-+				SpinBox *sb = memnew(SpinBox);
-+				sb->set_min(pd.min);
-+				sb->set_max(pd.max);
-+				sb->set_step(pd.step);
-+				sb->set_prefix(pd.name + ":");
-+				sb->set_value((double)n.params[j]);
-+				sb->connect("value_changed", callable_mp(this, &TextureGraphEditor::_param_number_changed).bind(p_id, j));
-+				ctrl = sb;
-+			} break;
-+			case PARAM_ENUM: {
-+				OptionButton *ob = memnew(OptionButton);
-+				const Vector<String> options = pd.options.split(",");
-+				for (int k = 0; k < options.size(); k++) {
-+					ob->add_item(pd.name + ": " + options[k]);
-+				}
-+				ob->select((int)n.params[j]);
-+				ob->connect("item_selected", callable_mp(this, &TextureGraphEditor::_param_enum_changed).bind(p_id, j));
-+				ctrl = ob;
-+			} break;
-+			case PARAM_COLOR: {
-+				ColorPickerButton *cp = memnew(ColorPickerButton);
-+				cp->set_text(pd.name);
-+				cp->set_pick_color((Color)n.params[j]);
-+				cp->connect("color_changed", callable_mp(this, &TextureGraphEditor::_param_color_changed).bind(p_id, j));
-+				ctrl = cp;
-+			} break;
-+		}
-+		if (ctrl) {
-+			ctrl->set_custom_minimum_size(Size2(200, 40) * EDSCALE);
-+			gn->add_child(ctrl);
-+			const int slot = rows + j;
-+			gn->set_slot(slot, false, 0, Color(), false, 0, Color());
-+		}
-+	}
-+}
-+
-+bool TextureGraphEditor::_depends_on(int p_node, int p_target, int p_depth) const {
-+	if (p_node == p_target) {
-+		return true;
-+	}
-+	if (p_depth > 64) {
-+		return true; // Treat very deep chains as cycles.
-+	}
-+	for (const Conn &c : conns) {
-+		if (c.to == p_node && _depends_on(c.from, p_target, p_depth + 1)) {
-+			return true;
-+		}
-+	}
-+	return false;
-+}
-+
-+bool TextureGraphEditor::_connect_nodes(int p_from, int p_to, int p_port) {
-+	if (p_from == p_to || !nodes.has(p_from) || !nodes.has(p_to)) {
-+		return false;
-+	}
-+	if (nodes[p_from].type == TG_OUTPUT) {
-+		return false;
-+	}
-+	if (p_port < 0 || p_port >= defs[nodes[p_to].type].inputs.size()) {
-+		return false;
-+	}
-+	if (_depends_on(p_from, p_to)) {
-+		_set_status(TTR("That connection would make a loop."));
-+		return false;
-+	}
-+	// An input holds one connection: replace the old one.
-+	for (int i = conns.size() - 1; i >= 0; i--) {
-+		if (conns[i].to == p_to && conns[i].port == p_port) {
-+			graph->disconnect_node(itos(conns[i].from), 0, itos(p_to), p_port);
-+			conns.remove_at(i);
-+		}
-+	}
-+	Conn c;
-+	c.from = p_from;
-+	c.to = p_to;
-+	c.port = p_port;
-+	conns.push_back(c);
-+	graph->connect_node(itos(p_from), 0, itos(p_to), p_port);
-+	return true;
-+}
-+
-+void TextureGraphEditor::_disconnect_nodes(int p_from, int p_to, int p_port) {
-+	for (int i = conns.size() - 1; i >= 0; i--) {
-+		if (conns[i].from == p_from && conns[i].to == p_to && conns[i].port == p_port) {
-+			conns.remove_at(i);
-+		}
-+	}
-+	graph->disconnect_node(itos(p_from), 0, itos(p_to), p_port);
-+}
-+
-+void TextureGraphEditor::_remove_node(int p_id) {
-+	for (int i = conns.size() - 1; i >= 0; i--) {
-+		if (conns[i].from == p_id || conns[i].to == p_id) {
-+			graph->disconnect_node(itos(conns[i].from), 0, itos(conns[i].to), conns[i].port);
-+			conns.remove_at(i);
-+		}
-+	}
-+	GraphNode **gn = ui_nodes.getptr(p_id);
-+	if (gn) {
-+		graph->remove_child(*gn);
-+		memdelete(*gn);
-+		ui_nodes.erase(p_id);
-+	}
-+	nodes.erase(p_id);
-+	if (selected_id == p_id) {
-+		selected_id = -1;
-+	}
-+}
-+
-+void TextureGraphEditor::_clear_graph() {
-+	graph->clear_connections();
-+	conns.clear();
-+	for (const KeyValue<int, GraphNode *> &kv : ui_nodes) {
-+		graph->remove_child(kv.value);
-+		memdelete(kv.value);
-+	}
-+	ui_nodes.clear();
-+	nodes.clear();
-+	selected_id = -1;
-+	next_id = 1;
-+}
-+
-+int TextureGraphEditor::_find_output() const {
-+	for (const KeyValue<int, GNode> &kv : nodes) {
-+		if (kv.value.type == TG_OUTPUT) {
-+			return kv.key;
-+		}
-+	}
-+	return -1;
-+}
-+
-+String TextureGraphEditor::_node_title(int p_id) const {
-+	const GNode *n = nodes.getptr(p_id);
-+	return n ? defs[n->type].title : String();
-+}
-+
-+// ---------------------------------------------------------------------------------------------------------------------
-+// Saving and loading.
-+// ---------------------------------------------------------------------------------------------------------------------
-+
-+Dictionary TextureGraphEditor::_to_dict() const {
-+	Array node_array;
-+	for (const KeyValue<int, GNode> &kv : nodes) {
-+		const GNode &n = kv.value;
-+		const NodeDef &def = defs[n.type];
-+		Dictionary d;
-+		d["id"] = kv.key;
-+		d["type"] = n.type;
-+		d["x"] = n.pos.x;
-+		d["y"] = n.pos.y;
-+		Array params;
-+		for (int j = 0; j < n.params.size(); j++) {
-+			if (j < def.params.size() && def.params[j].kind == PARAM_COLOR) {
-+				params.push_back(((Color)n.params[j]).to_html(true));
-+			} else {
-+				params.push_back(n.params[j]);
-+			}
-+		}
-+		d["params"] = params;
-+		node_array.push_back(d);
-+	}
-+	Array conn_array;
-+	for (const Conn &c : conns) {
-+		Dictionary d;
-+		d["from"] = c.from;
-+		d["to"] = c.to;
-+		d["port"] = c.port;
-+		conn_array.push_back(d);
-+	}
-+	Dictionary out;
-+	out["version"] = 1;
-+	out["nodes"] = node_array;
-+	out["connections"] = conn_array;
-+	return out;
-+}
-+
-+bool TextureGraphEditor::_from_dict(const Dictionary &p_dict) {
-+	if (!p_dict.has("nodes") || !p_dict.has("connections")) {
-+		return false;
-+	}
-+	_clear_graph();
-+	const Array node_array = p_dict["nodes"];
-+	for (int i = 0; i < node_array.size(); i++) {
-+		if (node_array[i].get_type() != Variant::DICTIONARY) {
-+			continue;
-+		}
-+		const Dictionary d = node_array[i];
-+		const int type = d.get("type", -1);
-+		if (type < 0 || type >= TG_MAX) {
-+			continue;
-+		}
-+		const NodeDef &def = defs[type];
-+		const Array raw = d.get("params", Array());
-+		Array params;
-+		for (int j = 0; j < raw.size() && j < def.params.size(); j++) {
-+			if (def.params[j].kind == PARAM_COLOR) {
-+				params.push_back(Color::html(String(raw[j])));
-+			} else if (def.params[j].kind == PARAM_FLOAT) {
-+				params.push_back((float)raw[j]);
-+			} else {
-+				params.push_back((int)raw[j]);
-+			}
-+		}
-+		_add_node(type, Vector2(d.get("x", 0.0), d.get("y", 0.0)), params, d.get("id", -1));
-+	}
-+	const Array conn_array = p_dict["connections"];
-+	for (int i = 0; i < conn_array.size(); i++) {
-+		if (conn_array[i].get_type() != Variant::DICTIONARY) {
-+			continue;
-+		}
-+		const Dictionary d = conn_array[i];
-+		_connect_nodes(d.get("from", -1), d.get("to", -1), d.get("port", 0));
-+	}
-+	return true;
-+}
-+
-+String TextureGraphEditor::_autosave_path() const {
-+	return EditorPaths::get_singleton()->get_project_settings_dir().path_join("texture_graph.json");
-+}
-+
-+void TextureGraphEditor::_autosave() const {
-+	Ref<FileAccess> f = FileAccess::open(_autosave_path(), FileAccess::WRITE);
-+	if (f.is_valid()) {
-+		f->store_string(JSON::stringify(_to_dict(), "\t"));
-+	}
-+}
-+
-+// ---------------------------------------------------------------------------------------------------------------------
-+// Presets: starting points that can be edited like any other graph.
-+// ---------------------------------------------------------------------------------------------------------------------
-+
-+void TextureGraphEditor::_load_preset(int p_preset) {
-+	_clear_graph();
-+
-+	auto link = [&](int a, int b, int port) {
-+		_connect_nodes(a, b, port);
-+	};
-+
-+	switch (p_preset) {
-+		case 0: { // Clouds.
-+			const int noise = _add_node(TG_NOISE, Vector2(20, 40), Array({ 0, 3, 6, 0.55f, 4 }));
-+			const int adjust = _add_node(TG_ADJUST, Vector2(300, 40), Array({ -0.1f, 1.8f, 1.0f, 0 }));
-+			const int color = _add_node(TG_COLORIZE, Vector2(560, 40), Array({ Color(0.18, 0.35, 0.65), Color(0.55, 0.7, 0.9), Color(1, 1, 1), 0.5f }));
-+			const int out = _add_node(TG_OUTPUT, Vector2(840, 40));
-+			link(noise, adjust, 0);
-+			link(adjust, color, 0);
-+			link(color, out, 0);
-+		} break;
-+		case 1: { // Stone.
-+			const int cells = _add_node(TG_NOISE, Vector2(20, 20), Array({ 1, 5, 1, 0.5f, 7 }));
-+			const int rough = _add_node(TG_NOISE, Vector2(20, 330), Array({ 2, 6, 5, 0.55f, 11 }));
-+			const int blend = _add_node(TG_BLEND, Vector2(300, 120), Array({ 3, 0.85f }));
-+			const int color = _add_node(TG_COLORIZE, Vector2(580, 120), Array({ Color(0.1, 0.1, 0.11), Color(0.38, 0.37, 0.36), Color(0.72, 0.71, 0.68), 0.5f }));
-+			const int out = _add_node(TG_OUTPUT, Vector2(860, 120));
-+			link(cells, blend, 0);
-+			link(rough, blend, 1);
-+			link(blend, color, 0);
-+			link(color, out, 0);
-+		} break;
-+		case 2: { // Lava.
-+			const int base = _add_node(TG_NOISE, Vector2(20, 20), Array({ 2, 4, 5, 0.55f, 5 }));
-+			const int offset = _add_node(TG_NOISE, Vector2(20, 330), Array({ 0, 3, 3, 0.5f, 9 }));
-+			const int warp = _add_node(TG_WARP, Vector2(300, 120), Array({ 0.3f }));
-+			const int color = _add_node(TG_COLORIZE, Vector2(580, 120), Array({ Color(0.05, 0.0, 0.0), Color(0.95, 0.25, 0.02), Color(1.0, 0.9, 0.35), 0.55f }));
-+			const int out = _add_node(TG_OUTPUT, Vector2(860, 120));
-+			link(base, warp, 0);
-+			link(offset, warp, 1);
-+			link(warp, color, 0);
-+			link(color, out, 0);
-+		} break;
-+		case 3: { // Soft glow sprite for particles.
-+			const int shape = _add_node(TG_SHAPE, Vector2(20, 40), Array({ 0, 0.9f, 0.9f }));
-+			const int color = _add_node(TG_COLORIZE, Vector2(300, 40), Array({ Color(1.0, 0.6, 0.1, 0.0), Color(1.0, 0.75, 0.3, 0.6), Color(1.0, 0.95, 0.8, 1.0), 0.5f }));
-+			const int out = _add_node(TG_OUTPUT, Vector2(580, 40));
-+			link(shape, color, 0);
-+			link(color, out, 0);
-+		} break;
-+		case 4: { // Checker tiles.
-+			const int checker = _add_node(TG_CHECKER, Vector2(20, 40), Array({ 8 }));
-+			const int color = _add_node(TG_COLORIZE, Vector2(300, 40), Array({ Color(0.15, 0.17, 0.2), Color(0.5, 0.5, 0.55), Color(0.85, 0.87, 0.9), 0.5f }));
-+			const int out = _add_node(TG_OUTPUT, Vector2(580, 40));
-+			link(checker, color, 0);
-+			link(color, out, 0);
-+		} break;
-+		case 5: { // Bumpy normal map.
-+			const int noise = _add_node(TG_NOISE, Vector2(20, 40), Array({ 1, 6, 2, 0.5f, 3 }));
-+			const int normal = _add_node(TG_NORMAL, Vector2(300, 40), Array({ 6.0f }));
-+			const int out = _add_node(TG_OUTPUT, Vector2(580, 40));
-+			link(noise, normal, 0);
-+			link(normal, out, 0);
-+		} break;
-+		default:
-+			break;
-+	}
-+	_graph_changed();
-+}
-+
-+// ---------------------------------------------------------------------------------------------------------------------
-+// UI callbacks.
-+// ---------------------------------------------------------------------------------------------------------------------
-+
-+void TextureGraphEditor::_set_status(const String &p_text) {
-+	if (status_label) {
-+		status_label->set_text(p_text);
-+	}
-+}
-+
-+void TextureGraphEditor::_graph_changed() {
-+	if (update_queued) {
-+		return;
-+	}
-+	update_queued = true;
-+	callable_mp(this, &TextureGraphEditor::_update_deferred).call_deferred();
-+}
-+
-+void TextureGraphEditor::_update_deferred() {
-+	update_queued = false;
-+	_update_preview();
-+	_autosave();
-+}
-+
-+void TextureGraphEditor::_update_preview() {
-+	int target = nodes.has(selected_id) ? selected_id : _find_output();
-+	if (target < 0) {
-+		preview_label->set_text(TTR("Add an Output node (Add Node > Output)."));
-+		preview_rect->set_texture(Ref<Texture2D>());
-+		return;
-+	}
-+	preview_label->set_text(vformat(TTR("Preview: %s"), _node_title(target)));
-+	const Ref<Image> img = _render(target, 128, tiled_check->is_pressed());
-+	preview_rect->set_texture(ImageTexture::create_from_image(img));
-+}
-+
-+void TextureGraphEditor::_param_number_changed(double p_value, int p_id, int p_param) {
-+	GNode *n = nodes.getptr(p_id);
-+	ERR_FAIL_NULL(n);
-+	const ParamDef &pd = defs[n->type].params[p_param];
-+	if (pd.kind == PARAM_INT) {
-+		n->params[p_param] = (int)Math::round(p_value);
-+	} else {
-+		n->params[p_param] = (float)p_value;
-+	}
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_param_enum_changed(int p_index, int p_id, int p_param) {
-+	GNode *n = nodes.getptr(p_id);
-+	ERR_FAIL_NULL(n);
-+	n->params[p_param] = p_index;
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_param_color_changed(const Color &p_color, int p_id, int p_param) {
-+	GNode *n = nodes.getptr(p_id);
-+	ERR_FAIL_NULL(n);
-+	n->params[p_param] = p_color;
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_connection_request(const StringName &p_from, int p_from_port, const StringName &p_to, int p_to_port) {
-+	if (_connect_nodes(String(p_from).to_int(), String(p_to).to_int(), p_to_port)) {
-+		_graph_changed();
-+	}
-+}
-+
-+void TextureGraphEditor::_disconnection_request(const StringName &p_from, int p_from_port, const StringName &p_to, int p_to_port) {
-+	_disconnect_nodes(String(p_from).to_int(), String(p_to).to_int(), p_to_port);
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_delete_nodes_request(const Array &p_nodes) {
-+	for (int i = 0; i < p_nodes.size(); i++) {
-+		_remove_node(String(p_nodes[i]).to_int());
-+	}
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_node_selected(Node *p_node) {
-+	if (p_node) {
-+		selected_id = String(p_node->get_name()).to_int();
-+		_graph_changed();
-+	}
-+}
-+
-+void TextureGraphEditor::_node_deselected(Node *p_node) {
-+	if (p_node && selected_id == String(p_node->get_name()).to_int()) {
-+		selected_id = -1;
-+		_graph_changed();
-+	}
-+}
-+
-+void TextureGraphEditor::_add_menu_pressed(int p_type) {
-+	if (p_type == TG_OUTPUT && _find_output() >= 0) {
-+		_set_status(TTR("There is already an Output node."));
-+		return;
-+	}
-+	_add_node(p_type, _new_node_position());
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_preset_menu_pressed(int p_preset) {
-+	_load_preset(p_preset);
-+	_set_status(TTR("Preset loaded. Tap a node to preview it, change values, then Bake PNG."));
-+}
-+
-+void TextureGraphEditor::_duplicate_pressed() {
-+	Vector<int> selected;
-+	for (const KeyValue<int, GraphNode *> &kv : ui_nodes) {
-+		if (kv.value->is_selected() && nodes[kv.key].type != TG_OUTPUT) {
-+			selected.push_back(kv.key);
-+		}
-+	}
-+	for (int id : selected) {
-+		const GNode n = nodes[id];
-+		_add_node(n.type, n.pos + Vector2(40, 40), n.params);
-+	}
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_delete_pressed() {
-+	Vector<int> selected;
-+	for (const KeyValue<int, GraphNode *> &kv : ui_nodes) {
-+		if (kv.value->is_selected()) {
-+			selected.push_back(kv.key);
-+		}
-+	}
-+	for (int id : selected) {
-+		_remove_node(id);
-+	}
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_clear_pressed() {
-+	_clear_graph();
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_preview_setting_changed(int p_unused) {
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_preview_tiled_toggled(bool p_pressed) {
-+	_graph_changed();
-+}
-+
-+void TextureGraphEditor::_bake_pressed() {
-+	if (_find_output() < 0) {
-+		_set_status(TTR("Add an Output node first."));
-+		return;
-+	}
-+	file_action = FILE_BAKE_PNG;
-+	file_dialog->clear_filters();
-+	file_dialog->add_filter("*.png", "PNG Image");
-+	file_dialog->set_file_mode(FileDialog::FILE_MODE_SAVE_FILE);
-+	file_dialog->set_current_path("res://texture.png");
-+	file_dialog->popup_file_dialog();
-+}
-+
-+void TextureGraphEditor::_save_graph_pressed() {
-+	file_action = FILE_SAVE_GRAPH;
-+	file_dialog->clear_filters();
-+	file_dialog->add_filter("*.json", "Texture Graph");
-+	file_dialog->set_file_mode(FileDialog::FILE_MODE_SAVE_FILE);
-+	file_dialog->set_current_path("res://texture_graph.json");
-+	file_dialog->popup_file_dialog();
-+}
-+
-+void TextureGraphEditor::_open_graph_pressed() {
-+	file_action = FILE_OPEN_GRAPH;
-+	file_dialog->clear_filters();
-+	file_dialog->add_filter("*.json", "Texture Graph");
-+	file_dialog->set_file_mode(FileDialog::FILE_MODE_OPEN_FILE);
-+	file_dialog->popup_file_dialog();
-+}
-+
-+void TextureGraphEditor::_file_selected(const String &p_path) {
-+	switch (file_action) {
-+		case FILE_BAKE_PNG: {
-+			static const int sizes[] = { 128, 256, 512, 1024, 2048 };
-+			const int size = sizes[CLAMP(size_option->get_selected(), 0, 4)];
-+			const int output = _find_output();
-+			if (output < 0) {
-+				return;
-+			}
-+			const Ref<Image> img = _render(output, size, false);
-+			const Error err = img->save_png(p_path);
-+			if (err != OK) {
-+				_set_status(vformat(TTR("Could not save %s."), p_path));
-+				return;
-+			}
-+			EditorFileSystem::get_singleton()->update_file(p_path);
-+			_set_status(vformat(TTR("Baked %dx%d texture to %s. It is now a normal texture in your project."), size, size, p_path));
-+		} break;
-+		case FILE_SAVE_GRAPH: {
-+			Ref<FileAccess> f = FileAccess::open(p_path, FileAccess::WRITE);
-+			if (f.is_null()) {
-+				_set_status(vformat(TTR("Could not save %s."), p_path));
-+				return;
-+			}
-+			f->store_string(JSON::stringify(_to_dict(), "\t"));
-+			EditorFileSystem::get_singleton()->update_file(p_path);
-+			_set_status(vformat(TTR("Saved graph to %s."), p_path));
-+		} break;
-+		case FILE_OPEN_GRAPH: {
-+			const Variant parsed = JSON::parse_string(FileAccess::get_file_as_string(p_path));
-+			if (parsed.get_type() != Variant::DICTIONARY || !_from_dict(parsed)) {
-+				_set_status(vformat(TTR("%s is not a texture graph."), p_path));
-+				return;
-+			}
-+			_graph_changed();
-+			_set_status(vformat(TTR("Opened %s."), p_path));
-+		} break;
-+	}
-+}
-+
-+void TextureGraphEditor::_notification(int p_what) {
-+	switch (p_what) {
-+		case NOTIFICATION_READY: {
-+			bool loaded = false;
-+			if (FileAccess::exists(_autosave_path())) {
-+				const Variant parsed = JSON::parse_string(FileAccess::get_file_as_string(_autosave_path()));
-+				if (parsed.get_type() == Variant::DICTIONARY) {
-+					loaded = _from_dict(parsed);
-+				}
-+			}
-+			if (!loaded || nodes.is_empty()) {
-+				_load_preset(0);
-+			} else {
-+				_graph_changed();
-+			}
-+		} break;
-+	}
-+}
-+
-+// ---------------------------------------------------------------------------------------------------------------------
-+// Construction.
-+// ---------------------------------------------------------------------------------------------------------------------
-+
-+TextureGraphEditor::TextureGraphEditor() {
-+	singleton = this;
-+	_init_defs();
-+
-+	set_name(TTRC("Texture Graph"));
-+	set_icon_name("ImageTexture");
-+#ifdef ANDROID_ENABLED
-+	// On Android the texture graph is a main screen tab, like the shader editor, so it gets the full window.
-+	set_default_slot(EditorDock::DOCK_SLOT_MAIN_SCREEN);
-+	set_available_layouts(EditorDock::DOCK_LAYOUT_MAIN_SCREEN | EditorDock::DOCK_LAYOUT_HORIZONTAL | EditorDock::DOCK_LAYOUT_FLOATING);
-+#else
-+	set_default_slot(EditorDock::DOCK_SLOT_BOTTOM);
-+	set_available_layouts(EditorDock::DOCK_LAYOUT_HORIZONTAL | EditorDock::DOCK_LAYOUT_FLOATING);
-+#endif
-+
-+	VBoxContainer *vbox = memnew(VBoxContainer);
-+	vbox->set_v_size_flags(Control::SIZE_EXPAND_FILL);
-+	add_child(vbox);
-+
-+	// Toolbar.
-+	HFlowContainer *toolbar = memnew(HFlowContainer);
-+	vbox->add_child(toolbar);
-+
-+	add_menu = memnew(MenuButton);
-+	add_menu->set_text(TTR("Add Node"));
-+	add_menu->set_flat(false);
-+	add_menu->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
-+	for (int i = 0; i < TG_MAX; i++) {
-+		add_menu->get_popup()->add_item(defs[i].title, i);
-+	}
-+	add_menu->get_popup()->connect("id_pressed", callable_mp(this, &TextureGraphEditor::_add_menu_pressed));
-+	toolbar->add_child(add_menu);
-+
-+	preset_menu = memnew(MenuButton);
-+	preset_menu->set_text(TTR("Presets"));
-+	preset_menu->set_flat(false);
-+	preset_menu->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
-+	preset_menu->get_popup()->add_item(TTR("Clouds"), 0);
-+	preset_menu->get_popup()->add_item(TTR("Stone"), 1);
-+	preset_menu->get_popup()->add_item(TTR("Lava"), 2);
-+	preset_menu->get_popup()->add_item(TTR("Soft Glow (VFX sprite)"), 3);
-+	preset_menu->get_popup()->add_item(TTR("Checker Tiles"), 4);
-+	preset_menu->get_popup()->add_item(TTR("Bumpy Normal Map"), 5);
-+	preset_menu->get_popup()->connect("id_pressed", callable_mp(this, &TextureGraphEditor::_preset_menu_pressed));
-+	toolbar->add_child(preset_menu);
-+
-+	struct ToolButton {
-+		const char *text;
-+		void (TextureGraphEditor::*method)();
-+	};
-+	const ToolButton tool_buttons[] = {
-+		{ "Duplicate", &TextureGraphEditor::_duplicate_pressed },
-+		{ "Delete", &TextureGraphEditor::_delete_pressed },
-+		{ "Clear", &TextureGraphEditor::_clear_pressed },
-+		{ "Open", &TextureGraphEditor::_open_graph_pressed },
-+		{ "Save", &TextureGraphEditor::_save_graph_pressed },
-+	};
-+	for (const ToolButton &tb : tool_buttons) {
-+		Button *b = memnew(Button);
-+		b->set_text(TTR(tb.text));
-+		b->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
-+		b->set_focus_mode(Control::FOCUS_NONE);
-+		b->connect(SceneStringName(pressed), callable_mp(this, tb.method));
-+		toolbar->add_child(b);
-+	}
-+
-+	// Graph on the left, preview and bake settings on the right.
-+	HSplitContainer *split = memnew(HSplitContainer);
-+	split->set_v_size_flags(Control::SIZE_EXPAND_FILL);
-+	vbox->add_child(split);
-+
-+	graph = memnew(GraphEdit);
-+	graph->set_h_size_flags(Control::SIZE_EXPAND_FILL);
-+	graph->set_v_size_flags(Control::SIZE_EXPAND_FILL);
-+	graph->set_custom_minimum_size(Size2(260, 220) * EDSCALE);
-+	graph->set_right_disconnects(true);
-+	graph->connect("connection_request", callable_mp(this, &TextureGraphEditor::_connection_request));
-+	graph->connect("disconnection_request", callable_mp(this, &TextureGraphEditor::_disconnection_request));
-+	graph->connect("delete_nodes_request", callable_mp(this, &TextureGraphEditor::_delete_nodes_request));
-+	graph->connect("node_selected", callable_mp(this, &TextureGraphEditor::_node_selected));
-+	graph->connect("node_deselected", callable_mp(this, &TextureGraphEditor::_node_deselected));
-+	split->add_child(graph);
-+
-+	VBoxContainer *side = memnew(VBoxContainer);
-+	side->set_custom_minimum_size(Size2(210, 0) * EDSCALE);
-+	split->add_child(side);
-+
-+	preview_label = memnew(Label);
-+	preview_label->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
-+	side->add_child(preview_label);
-+
-+	preview_rect = memnew(TextureRect);
-+	preview_rect->set_custom_minimum_size(Size2(200, 200) * EDSCALE);
-+	preview_rect->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
-+	preview_rect->set_stretch_mode(TextureRect::STRETCH_KEEP_ASPECT_CENTERED);
-+	preview_rect->set_texture_filter(CanvasItem::TEXTURE_FILTER_LINEAR);
-+	side->add_child(preview_rect);
-+
-+	tiled_check = memnew(CheckButton);
-+	tiled_check->set_text(TTR("Preview tiled 2x2"));
-+	tiled_check->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
-+	tiled_check->connect("toggled", callable_mp(this, &TextureGraphEditor::_preview_tiled_toggled));
-+	side->add_child(tiled_check);
-+
-+	size_option = memnew(OptionButton);
-+	size_option->set_custom_minimum_size(Size2(0, 44) * EDSCALE);
-+	const char *size_names[] = { "128 x 128", "256 x 256", "512 x 512", "1024 x 1024", "2048 x 2048" };
-+	for (const char *size_name : size_names) {
-+		size_option->add_item(size_name);
-+	}
-+	size_option->select(2);
-+	side->add_child(size_option);
-+
-+	Button *bake = memnew(Button);
-+	bake->set_text(TTR("Bake PNG"));
-+	bake->set_tooltip_text(TTR("Render the Output node to a PNG in your project. Noise tiles seamlessly."));
-+	bake->set_custom_minimum_size(Size2(0, 48) * EDSCALE);
-+	bake->set_focus_mode(Control::FOCUS_NONE);
-+	bake->connect(SceneStringName(pressed), callable_mp(this, &TextureGraphEditor::_bake_pressed));
-+	side->add_child(bake);
-+
-+	status_label = memnew(Label);
-+	status_label->set_autowrap_mode(TextServer::AUTOWRAP_WORD_SMART);
-+	status_label->set_custom_minimum_size(Size2(190, 0) * EDSCALE);
-+	status_label->set_text(TTR("Tap a node to preview it. Drag from a right port to a left port to connect."));
-+	side->add_child(status_label);
-+
-+	file_dialog = memnew(EditorFileDialog);
-+	file_dialog->set_access(FileDialog::ACCESS_RESOURCES);
-+	file_dialog->connect("file_selected", callable_mp(this, &TextureGraphEditor::_file_selected));
-+	add_child(file_dialog);
-+}
-+
-+TextureGraphEditor::~TextureGraphEditor() {
-+	if (singleton == this) {
-+		singleton = nullptr;
-+	}
-+}

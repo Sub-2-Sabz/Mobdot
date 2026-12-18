@@ -1,0 +1,196 @@
+diff --git a/platform/android/java/lib/src/main/java/org/godotengine/godot/GodotIO.java b/platform/android/java/lib/src/main/java/org/godotengine/godot/GodotIO.java
+index dc68a84..67c8887 100644
+--- a/platform/android/java/lib/src/main/java/org/godotengine/godot/GodotIO.java
++++ b/platform/android/java/lib/src/main/java/org/godotengine/godot/GodotIO.java
+@@ -32,11 +32,13 @@ package org.godotengine.godot;
+ 
+ import org.godotengine.godot.error.Error;
+ import org.godotengine.godot.input.GodotEditText;
++import org.godotengine.godot.utils.PermissionsUtil;
+ 
+ import android.app.Activity;
+ import android.content.Context;
+ import android.content.Intent;
+ import android.content.pm.ActivityInfo;
++import android.content.pm.PackageManager;
+ import android.graphics.Rect;
+ import android.net.Uri;
+ import android.os.Build;
+@@ -51,6 +53,7 @@ import android.view.Surface;
+ import android.view.View;
+ import android.view.WindowInsets;
+ import android.view.WindowManager;
++import android.widget.Toast;
+ 
+ import androidx.core.content.FileProvider;
+ import androidx.core.graphics.Insets;
+@@ -101,7 +104,67 @@ public class GodotIO {
+ 	// MISCELLANEOUS OS IO
+ 	/////////////////////////
+ 
++	// Termux (https://termux.dev) runs the Rust compiler natively on Android. The editor asks it to build through
++	// a "mobdot-termux://run?script=..." link, so no other code needs to know about Android intents.
++	private static final String TERMUX_PACKAGE = "com.termux";
++	private static final String TERMUX_RUN_PERMISSION = "com.termux.permission.RUN_COMMAND";
++
++	private void showToast(final String message) {
++		final Activity activity = godot.getActivity();
++		if (activity != null) {
++			activity.runOnUiThread(() -> Toast.makeText(activity, message, Toast.LENGTH_LONG).show());
++		}
++	}
++
++	private int runInTermux(String uriString) {
++		try {
++			Context context = getContext();
++			Activity activity = godot.getActivity();
++
++			try {
++				context.getPackageManager().getPackageInfo(TERMUX_PACKAGE, 0);
++			} catch (PackageManager.NameNotFoundException e) {
++				showToast("Termux is not installed. Install it from F-Droid or GitHub.");
++				return Error.ERR_UNAVAILABLE.toNativeValue();
++			}
++
++			// The first time, Android asks to allow this app to run commands in Termux.
++			if (activity != null && !PermissionsUtil.requestPermission(TERMUX_RUN_PERMISSION, activity)) {
++				showToast("Allow the Termux permission, then tap Build again.");
++				return Error.ERR_UNAUTHORIZED.toNativeValue();
++			}
++
++			String script = Uri.parse(uriString).getQueryParameter("script");
++			if (TextUtils.isEmpty(script)) {
++				return Error.FAILED.toNativeValue();
++			}
++
++			Intent intent = new Intent("com.termux.RUN_COMMAND");
++			intent.setClassName(TERMUX_PACKAGE, "com.termux.app.RunCommandService");
++			intent.putExtra("com.termux.RUN_COMMAND_PATH", "/data/data/com.termux/files/usr/bin/bash");
++			intent.putExtra("com.termux.RUN_COMMAND_ARGUMENTS", new String[] { "-lc", script });
++			intent.putExtra("com.termux.RUN_COMMAND_BACKGROUND", false);
++			intent.putExtra("com.termux.RUN_COMMAND_SESSION_ACTION", "0"); // Open Termux so the build output is visible.
++			if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
++				context.startForegroundService(intent);
++			} else {
++				context.startService(intent);
++			}
++			return Error.OK.toNativeValue();
++		} catch (SecurityException e) {
++			Log.e(TAG, "Termux refused the command", e);
++			showToast("Termux refused it. In Termux run: mkdir -p ~/.termux && echo allow-external-apps=true >> ~/.termux/termux.properties, then restart Termux.");
++			return Error.ERR_UNAUTHORIZED.toNativeValue();
++		} catch (Exception e) {
++			Log.e(TAG, "Unable to run the command in Termux", e);
++			return Error.FAILED.toNativeValue();
++		}
++	}
++
+ 	public int openURI(String uriString) {
++		if (uriString.startsWith("mobdot-termux://")) {
++			return runInTermux(uriString);
++		}
+ 		try {
+ 			Context context = getContext();
+ 
+diff --git a/scene/debugger/scene_debugger.cpp b/scene/debugger/scene_debugger.cpp
+index 699838c..5151c25 100644
+--- a/scene/debugger/scene_debugger.cpp
++++ b/scene/debugger/scene_debugger.cpp
+@@ -33,6 +33,7 @@
+ #include "core/config/engine.h"
+ #include "core/debugger/debugger_marshalls.h"
+ #include "core/debugger/engine_debugger.h"
++#include "core/math/expression.h"
+ #include "core/debugger/remote_debugger.h"
+ #include "core/input/input.h"
+ #include "core/input/shortcut.h"
+@@ -220,6 +221,32 @@ Error SceneDebugger::_msg_setup_game_view(const Array &p_args) {
+ 	return OK;
+ }
+ 
++// Runs an expression sent by the editor console, with the current scene as the base object,
++// and sends the result (or the error) back.
++Error SceneDebugger::_msg_console_eval(const Array &p_args) {
++	ERR_FAIL_COND_V(p_args.is_empty(), ERR_INVALID_DATA);
++
++	String result;
++	Expression expression;
++	if (expression.parse(p_args[0]) != OK) {
++		result = "Error: " + expression.get_error_text();
++	} else {
++		SceneTree *tree = SceneTree::get_singleton();
++		Object *base = tree ? tree->get_current_scene() : nullptr;
++		const Variant value = expression.execute(Array(), base, false);
++		if (expression.has_execute_failed()) {
++			result = "Error: " + expression.get_error_text();
++		} else {
++			result = String(value);
++		}
++	}
++
++	Array reply;
++	reply.push_back(result);
++	EngineDebugger::get_singleton()->send_message("scene:console_result", reply);
++	return OK;
++}
++
+ Error SceneDebugger::_msg_request_scene_tree(const Array &p_args) {
+ 	LiveEditor::get_singleton()->_send_tree();
+ 	return OK;
+@@ -713,6 +740,7 @@ void SceneDebugger::_init_message_handlers() {
+ 	message_handlers["setup_game_view"] = _msg_setup_game_view;
+ 	message_handlers["setup_embedded_shortcuts"] = _msg_setup_embedded_shortcuts;
+ 	message_handlers["request_scene_tree"] = _msg_request_scene_tree;
++	message_handlers["console_eval"] = _msg_console_eval;
+ 	message_handlers["save_node"] = _msg_save_node;
+ 	message_handlers["inspect_objects"] = _msg_inspect_objects;
+ 	message_handlers["change_canvas_item_states"] = _msg_change_canvas_item_states;
+diff --git a/scene/debugger/scene_debugger.h b/scene/debugger/scene_debugger.h
+index 29d6a7a..0f99f5f 100644
+--- a/scene/debugger/scene_debugger.h
++++ b/scene/debugger/scene_debugger.h
+@@ -72,6 +72,7 @@ private:
+ 	static Error _msg_setup_game_view(const Array &p_args);
+ 	static Error _msg_setup_embedded_shortcuts(const Array &p_args);
+ 	static Error _msg_request_scene_tree(const Array &p_args);
++	static Error _msg_console_eval(const Array &p_args);
+ 	static Error _msg_save_node(const Array &p_args);
+ 	static Error _msg_inspect_objects(const Array &p_args);
+ 	static Error _msg_change_canvas_item_states(const Array &p_args);
+diff --git a/scene/debugger/view_3d_controller.cpp b/scene/debugger/view_3d_controller.cpp
+index 1c297a4..a6d812f 100644
+--- a/scene/debugger/view_3d_controller.cpp
++++ b/scene/debugger/view_3d_controller.cpp
+@@ -238,6 +238,12 @@ bool View3DController::gui_input(const Ref<InputEvent> &p_event, const Rect2 &p_
+ 			}
+ 		}
+ 
++		// On touchscreens pinching already zooms, so a plain two finger drag is more useful as pan than as orbit.
++		// Orbiting stays available through the navigation gizmo and when a modifier is held.
++		if (two_finger_drag_pans && !freelook && nav_mode == NAV_MODE_ORBIT && !pan_gesture->is_shift_pressed() && !pan_gesture->is_ctrl_pressed() && !pan_gesture->is_alt_pressed() && !pan_gesture->is_meta_pressed()) {
++			nav_mode = NAV_MODE_PAN;
++		}
++
+ 		switch (nav_mode) {
+ 			case NAV_MODE_PAN: {
+ 				cursor_pan(pan_gesture, -pan_gesture->get_delta());
+diff --git a/scene/debugger/view_3d_controller.h b/scene/debugger/view_3d_controller.h
+index d0cf955..44743de 100644
+--- a/scene/debugger/view_3d_controller.h
++++ b/scene/debugger/view_3d_controller.h
+@@ -218,6 +218,7 @@ private:
+ 	int zoom_failed_attempts_count = 0;
+ 
+ 	float translation_sensitivity = 0;
++	bool two_finger_drag_pans = false; // Touchscreens: a two finger drag without modifiers pans instead of orbiting.
+ 	float translation_inertia = 0;
+ 
+ 	float angle_snap_threshold = 0;
+@@ -313,6 +314,7 @@ public:
+ 
+ 	void set_translation_sensitivity(const float p_sensitivity) { translation_sensitivity = p_sensitivity; }
+ 	void set_translation_inertia(const float p_inertia) { translation_inertia = p_inertia; }
++	void set_two_finger_drag_pans(const bool p_enabled) { two_finger_drag_pans = p_enabled; }
+ 
+ 	void set_angle_snap_threshold(const float p_threshold) { angle_snap_threshold = p_threshold; }
+ 
