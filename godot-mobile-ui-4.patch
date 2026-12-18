@@ -898,10 +898,10 @@ index bad5570..70bd3a5 100644
  
 diff --git a/editor/project_manager/rust_scaffold.cpp b/editor/project_manager/rust_scaffold.cpp
 new file mode 100644
-index 0000000..0e45aaf
+index 0000000..92d3026
 --- /dev/null
 +++ b/editor/project_manager/rust_scaffold.cpp
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,233 @@
 +/**************************************************************************/
 +/*  rust_scaffold.cpp                                                      */
 +/**************************************************************************/
@@ -1120,14 +1120,15 @@ index 0000000..0e45aaf
 +	cls = "Rust" + cls;
 +
 +	Ref<DirAccess> da = DirAccess::create_for_path(p_project_path);
-+	if (da.is_null() || da->make_dir_recursive(p_project_path.path_join("rust/src")) != OK || da->make_dir_recursive(p_project_path.path_join("bin")) != OK || da->make_dir_recursive(p_project_path.path_join(".github/workflows")) != OK) {
++	if (da.is_null() || da->make_dir_recursive(p_project_path.path_join("rust/src")) != OK || da->make_dir_recursive(p_project_path.path_join("bin")) != OK || da->make_dir_recursive(p_project_path.path_join("rust/target")) != OK || da->make_dir_recursive(p_project_path.path_join(".github/workflows")) != OK) {
 +		return "Couldn't create the Rust project folders.";
 +	}
 +
 +	bool ok = true;
 +	ok &= _write(p_project_path.path_join("rust/Cargo.toml"), _fill(RUST_CARGO_TOML, lib, cls));
 +	ok &= _write(p_project_path.path_join("rust/src/lib.rs"), _fill(RUST_LIB_RS, lib, cls));
-+	ok &= _write(p_project_path.path_join("rust/.gdignore"), ""); // Godot must not scan the Rust sources or build output.
++	// Rust sources stay visible so they can be edited in the script editor. Build output goes to rust/target, ignored below.
++	ok &= _write(p_project_path.path_join("rust/target/.gdignore"), "");
 +	ok &= _write(p_project_path.path_join(lib + ".gdextension"), _fill(RUST_GDEXTENSION, lib, cls));
 +	ok &= _write(p_project_path.path_join(".github/workflows/build-rust.yml"), _fill(RUST_WORKFLOW, lib, cls));
 +	ok &= _write(p_project_path.path_join("RUST_README.md"), _fill(RUST_README, lib, cls));

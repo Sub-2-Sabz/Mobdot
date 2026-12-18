@@ -499,6 +499,225 @@ index 0000000..0318019
 +	static const char *const *get_control_keywords();
 +	static const char *const *get_types();
 +};
+diff --git a/editor/script/script_create_dialog.cpp b/editor/script/script_create_dialog.cpp
+index 8555511..c72fb52 100644
+--- a/editor/script/script_create_dialog.cpp
++++ b/editor/script/script_create_dialog.cpp
+@@ -183,6 +183,29 @@ bool ScriptCreateDialog::_can_be_built_in() {
+ 	return (supports_built_in && built_in_enabled);
+ }
+ 
++bool ScriptCreateDialog::_is_rust() const {
++	return rust_index >= 0 && language_menu->get_selected() == rust_index;
++}
++
++static String _rust_pascal_case(const String &p_name) {
++	String out;
++	bool upper_next = true;
++	for (int i = 0; i < p_name.length(); i++) {
++		const char32_t c = p_name[i];
++		const bool ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
++		if (!ok) {
++			upper_next = true;
++			continue;
++		}
++		if (out.is_empty() && c >= '0' && c <= '9') {
++			out += "Node";
++		}
++		out += String::chr(upper_next ? (c >= 'a' && c <= 'z' ? c - 32 : c) : c);
++		upper_next = false;
++	}
++	return out.is_empty() ? String("MyNode") : out;
++}
++
+ String ScriptCreateDialog::_adjust_file_path(const String &p_base_path) const {
+ 	if (p_base_path.is_empty()) {
+ 		return p_base_path;
+@@ -190,6 +213,11 @@ String ScriptCreateDialog::_adjust_file_path(const String &p_base_path) const {
+ 
+ 	String base_dir = p_base_path.get_base_dir();
+ 	String file_name = p_base_path.get_file().get_basename();
++	if (_is_rust()) {
++		// Rust modules are snake_case.
++		file_name = EditorNode::adjust_script_name_casing(file_name, ScriptLanguage::SCRIPT_NAME_CASING_SNAKE_CASE);
++		return base_dir.path_join(file_name + ".rs");
++	}
+ 	file_name = EditorNode::adjust_script_name_casing(file_name, language->preferred_file_name_casing());
+ 	String extension = language->get_extension();
+ 	return base_dir.path_join(file_name + "." + extension);
+@@ -283,7 +311,13 @@ String ScriptCreateDialog::_validate_path(const String &p_path, bool p_file_must
+ 	// Check file extension.
+ 	bool found = false;
+ 	bool match = false;
+-	for (int l = 0; l < language_menu->get_item_count(); l++) {
++	if (_is_rust()) {
++		if (!p.has_extension("rs")) {
++			return TTRC("Extension doesn't match chosen language.");
++		}
++		return String();
++	}
++	for (int l = 0; l < ScriptServer::get_language_count(); l++) {
+ 		if (p.has_extension(ScriptServer::get_language(l)->get_extension())) {
+ 			found = true;
+ 			match = l == language_menu->get_selected();
+@@ -366,7 +400,57 @@ void ScriptCreateDialog::ok_pressed() {
+ 	validation_panel->update();
+ }
+ 
++void ScriptCreateDialog::_create_rust_file() {
++	String lpath = ProjectSettings::get_singleton()->localize_path(file_path->get_text().strip_edges());
++	const String module_name = lpath.get_file().get_basename();
++	const String class_name = _rust_pascal_case(module_name);
++
++	String parent = parent_name->get_text().strip_edges();
++	if (!ClassDB::class_exists(parent)) {
++		parent = "Node";
++	}
++
++	String code = "use godot::classes::{I@P@, @P@};\nuse godot::prelude::*;\n\n";
++	code += "#[derive(GodotClass)]\n#[class(base=@P@)]\npub struct @C@ {\n    base: Base<@P@>,\n}\n\n";
++	code += "#[godot_api]\nimpl I@P@ for @C@ {\n    fn init(base: Base<@P@>) -> Self {\n        Self { base }\n    }\n\n";
++	code += "    fn ready(&mut self) {\n        godot_print!(\"@C@ is ready\");\n    }\n}\n";
++	code = code.replace("@P@", parent).replace("@C@", class_name);
++
++	Error err = OK;
++	{
++		Ref<FileAccess> f = FileAccess::open(lpath, FileAccess::WRITE, &err);
++		if (f.is_null()) {
++			alert->set_text(TTR("Error - Could not create script in filesystem."));
++			alert->popup_centered();
++			return;
++		}
++		f->store_string(code);
++	}
++
++	// Register the module in lib.rs so cargo compiles it.
++	const String lib_path = lpath.get_base_dir().path_join("lib.rs");
++	if (lpath != lib_path && FileAccess::exists(lib_path)) {
++		String lib = FileAccess::get_file_as_string(lib_path);
++		const String decl = "mod " + module_name + ";";
++		if (!lib.contains(decl)) {
++			FileAccess::open(lib_path, FileAccess::WRITE)->store_string(decl + "\npub use " + module_name + "::" + class_name + ";\n" + lib);
++		}
++	}
++
++	EditorFileSystem::get_singleton()->update_file(lpath);
++	Ref<Resource> res = ResourceLoader::load(lpath);
++	if (res.is_valid()) {
++		EditorNode::get_singleton()->push_item(res.ptr());
++	}
++	hide();
++}
++
+ void ScriptCreateDialog::_create_new() {
++	if (_is_rust()) {
++		_create_rust_file();
++		return;
++	}
++
+ 	Ref<Script> scr;
+ 
+ 	const ScriptLanguage::ScriptTemplate sinfo = _get_current_template();
+@@ -403,6 +487,17 @@ void ScriptCreateDialog::_create_new() {
+ 
+ void ScriptCreateDialog::_load_exist() {
+ 	String path = file_path->get_text();
++	if (_is_rust()) {
++		Ref<Resource> rust_res = ResourceLoader::load(path);
++		if (rust_res.is_null()) {
++			alert->set_text(vformat(TTR("Error loading script from %s"), path));
++			alert->popup_centered();
++			return;
++		}
++		EditorNode::get_singleton()->push_item(rust_res.ptr());
++		hide();
++		return;
++	}
+ 	Ref<Resource> p_script = ResourceLoader::load(path, "Script");
+ 	if (p_script.is_null()) {
+ 		alert->set_text(vformat(TTR("Error loading script from %s"), path));
+@@ -415,15 +510,26 @@ void ScriptCreateDialog::_load_exist() {
+ }
+ 
+ void ScriptCreateDialog::_language_changed(int l) {
+-	language = ScriptServer::get_language(l);
+-	if (language == nullptr) {
+-		return;
+-	}
+-
+-	can_inherit_from_file = language->can_inherit_from_file();
+-	supports_built_in = language->supports_builtin_mode();
+-	if (!supports_built_in) {
++	if (rust_index >= 0 && l == rust_index) {
++		// Keep a real language around for the shared dialog state, Rust itself has no ScriptLanguage.
++		language = ScriptServer::get_language(MAX(default_language, 0));
++		if (language == nullptr) {
++			return;
++		}
++		can_inherit_from_file = false;
++		supports_built_in = false;
+ 		is_built_in = false;
++	} else {
++		language = ScriptServer::get_language(l);
++		if (language == nullptr) {
++			return;
++		}
++
++		can_inherit_from_file = language->can_inherit_from_file();
++		supports_built_in = language->supports_builtin_mode();
++		if (!supports_built_in) {
++			is_built_in = false;
++		}
+ 	}
+ 
+ 	String path = file_path->get_text();
+@@ -469,7 +575,7 @@ void ScriptCreateDialog::_browse_path(bool browse_parent, bool p_save) {
+ 	file_browse->set_customization_flag_enabled(FileDialog::CUSTOMIZATION_OVERWRITE_WARNING, false);
+ 
+ 	file_browse->clear_filters();
+-	file_browse->add_filter("*." + ScriptServer::get_language(language_menu->get_selected())->get_extension());
++	file_browse->add_filter("*." + (_is_rust() ? String("rs") : ScriptServer::get_language(language_menu->get_selected())->get_extension()));
+ 
+ 	file_browse->set_current_path(file_path->get_text());
+ 	file_browse->popup_file_dialog();
+@@ -709,6 +815,10 @@ void ScriptCreateDialog::_update_dialog() {
+ 		template_inactive_message = TTRC("Empty");
+ 	}
+ 
++	if (_is_rust() && is_new_file) {
++		template_inactive_message = TTRC("godot-rust class (also added to lib.rs).");
++	}
++
+ 	if (!template_inactive_message.is_empty()) {
+ 		template_menu->set_disabled(true);
+ 		template_menu->clear();
+@@ -905,6 +1015,10 @@ ScriptCreateDialog::ScriptCreateDialog() {
+ 			default_language = i;
+ 		}
+ 	}
++	if (ScriptServer::get_language_count() > 0) {
++		rust_index = language_menu->get_item_count();
++		language_menu->add_item("Rust");
++	}
+ 	if (ScriptServer::get_language_count() == 0) {
+ 		// Edge Case 1: No scripting languages exist at all.
+ 		get_ok_button()->set_disabled(true); // Explicitly disable the confirmation button to prevent downstream crashes.
+diff --git a/editor/script/script_create_dialog.h b/editor/script/script_create_dialog.h
+index 9ce554e..57d184d 100644
+--- a/editor/script/script_create_dialog.h
++++ b/editor/script/script_create_dialog.h
+@@ -78,6 +78,11 @@ class ScriptCreateDialog : public ConfirmationDialog {
+ 	bool built_in_enabled = true;
+ 	bool load_enabled = true;
+ 	int default_language;
++	// Extra "Rust" entry at the end of the language menu. Rust is not a ScriptLanguage:
++	// choosing it creates a godot-rust .rs source file instead of a Script resource.
++	int rust_index = -1;
++	bool _is_rust() const;
++	void _create_rust_file();
+ 	bool re_check_path = false;
+ 	bool missing_base_dir = false;
+ 
 diff --git a/editor/script/script_editor_plugin.cpp b/editor/script/script_editor_plugin.cpp
 index 348df2c..b9de61e 100644
 --- a/editor/script/script_editor_plugin.cpp
